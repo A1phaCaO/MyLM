@@ -7,6 +7,7 @@ requires-python = ">=3.14"
 dependencies = [
     "bitsandbytes>=0.50.0",
     "matplotlib>=3.10.9",
+    "numpy>=2.5.4",
     "pandas>=3.0.3",
     "pyarrow>=24.0.0",
     "pyparsing>=3.3.2",
@@ -15,7 +16,7 @@ dependencies = [
     "sentencepiece>=0.2.2",
     "tensorboard>=2.20.0",
     "tokenizers>=0.23.1",
-    "torch==2.13.0+cu132",
+    "torch==2.15.0+cu134",
     "tqdm>=4.66.5",
     "triton-windows>=3.7.1.post27",
 ]
@@ -25,4 +26,4 @@ url = "https://mirrors.aliyun.com/pypi/simple/"
 default = true
 
 [[tool.uv.index]]
-url = "https://mirrors.nju.edu.cn/pytorch/whl/cu132"
+url = "https://mirrors.nju.edu.cn/pytorch/whl/cu134"
