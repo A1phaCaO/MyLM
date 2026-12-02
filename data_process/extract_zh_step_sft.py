@@ -7,10 +7,14 @@
 """
 import json
 import os
+import sys
 from tqdm import tqdm
 
-INPUT_PATH = r"train_text\RAW\Step-SFT-chunk 97.json"
-OUTPUT_PATH = r"train_text\SFT\step_sft_chunk97_zh_sft.txt"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chatml_format import escape_text  # noqa: E402
+
+INPUT_PATH = r"train_text\RAW\Step-SFT-chunk 96.json"
+OUTPUT_PATH = r"train_text\SFT\step_sft_chunk96_zh_sft.txt"
 
 CJK_RATIO_THRESHOLD = 0.4
 
@@ -36,10 +40,8 @@ def to_chatml(item):
         if role not in ("user", "assistant"):
             continue
         content = m.get("content") or m.get("reasoning_content") or ""
-        # 真实换行统一转成字面量 \n，保证每行 = 一条完整对话
-        content = (
-            content.replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
-        )
+        # 存储层转义：真实换行 -> 字面 \n，字面反斜杠 -> \\（见 chatml_format.py）
+        content = escape_text(content)
         turns.append(f"<|im_start|>{role}\\n{content}<|im_end|>\\n")
     # 行内分隔符为字面量 \n，行尾用真实 CRLF（对齐参考文件）
     return "".join(turns) + "\r\n"

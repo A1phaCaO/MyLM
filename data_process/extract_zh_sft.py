@@ -6,7 +6,11 @@
 """
 import json
 import os
+import sys
 from tqdm import tqdm
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chatml_format import escape_text  # noqa: E402
 
 INPUT_PATH = os.path.join(os.path.dirname(__file__), "processed_data.jsonl")
 OUTPUT_PATH = os.path.join(
@@ -18,8 +22,8 @@ TARGET_LANG = "zh-cn"
 
 
 def _escape(text):
-    # 真实换行统一转成字面量 \n，保证每行 = 一条完整对话
-    return text.replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
+    # 存储层转义：真实换行 -> 字面 \n，字面反斜杠 -> \\（见 chatml_format.py）
+    return escape_text(text)
 
 
 def to_chatml(conversations):

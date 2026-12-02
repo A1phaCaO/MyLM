@@ -46,6 +46,9 @@ import time
 import urllib.request
 from collections import deque
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chatml_format import escape_text  # noqa: E402
+
 # ========================= 可配置常量 =========================
 # 以下为未指定 CLI 参数时的默认值；日常调参直接走命令行（如 --temp 0.9 --max-tokens 512）
 
@@ -73,13 +76,14 @@ SERVER_LOG = os.path.join(os.path.dirname(
 # llama-server 配置
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 18080
-PARALLEL = 24                # --parallel：回答消费者线程数。2026-10-06 完整扫描+
-                             # 服务端探针实测（off+fa/poll）：聚合 tok/s
-                             # np6=239 / np12=338 / np16=394，K 超订阅仅 +8%；
-                             # 16 为吞吐最优，再高进入平台期（每步固定成本墙）
-PRODUCERS = 3                # --producers：出题生产者线程数（实测恒为 1 最优：
-                             # 单题模式 P2N2s4≈19 条/分 vs P1N4s4≈43，多出的生产者
-                             # 过度出题、在途请求偷走回答槽位算力，不要调大）
+PARALLEL = 24                # --parallel：回答消费者线程数。
+                             # 2026-10-06 服务端探针（旧模型 off+fa/poll，np6=239 /
+                             # np12=338 / np16=394 tok/s）显示 16 附近进入平台期；
+                             # 24 是换 MiniCPM5-2B 后重扫的取值，换模型需重新扫。
+PRODUCERS = 3                # --producers：出题生产者线程数。
+                             # 旧模型单题模式实测 P1N4s4≈43 条/分 > P2N2s4≈19，
+                             # 生产者过多会偷走回答槽位算力；批量模式（qpb>1）
+                             # 一次请求出整批，3 个生产者足以喂满 24 个消费者。
 SLOTS = 0                    # -np：服务端槽位数；0 = 自动（生产者 + 消费者）
 # -c：总上下文 token；0 = 自动（槽数 × (max_tokens + 256)）
 CONTEXT = 0
@@ -101,19 +105,19 @@ TOP_P = 0.95                 # top-p（核采样）阈值（--top-p；1.0 = 关�
 SEED = -1                    # 随机种子（-1 = 每次随机）
 MAX_RETRIES = 3              # 单条样本失败重试次数
 REQUEST_TIMEOUT = 300        # 单次 HTTP 请求超时（秒）
-QUESTIONS_PER_BATCH = 8     # 一个对话批量生成的问题数（=1 时自动取消批量机制）
+QUESTIONS_PER_BATCH = 4     # 一个对话批量生成的问题数（=1 时自动取消批量机制）
 MAX_EMPTY_ROUNDS = 8         # 生产者连续这么多轮零产新题则判服务异常并终止
 
 # 问题生成的主题池（--topics 可覆盖）
 TOPICS = [
     "人文历史", "事件点评", "通识问答", "科普问答", "经济与社会发展", "科学常识", "常识问答", "编程技术", "文学创作",
     "心理健康", "学习方法", "生活技巧", "数学", "科技数码", "艺术与文体", #"询问对方身份",
-    "美食", "旅行", "职业规划", "传统文化", "人工智能", "工程技术"
+    "美食", "旅行", "职业规划", "传统文化", "人工智能", "工程技术", "主体不限，自由发挥"
 ]
 
 # 系统提示词
 SYSTEM_QUESTION_PROMPT = (
-    "你是一个中文数据生成助手。请基于给定的主题，生成一批互不相同、**答案简单、"
+    "你是一个中文数据生成助手。请参考给定的主题，发挥创意，生成一批互不相同、**答案简单、"
     "内容多样**、有讨论价值的问题。每行一个问题，用\"1.\" \"2.\"等数字编号开头。"
     "只输出编号问题列表，不要任何解释、前缀或后缀。"
 )
@@ -158,12 +162,11 @@ def sanitize(text: str) -> str:
 
 
 def to_chatml_line(question: str, answer: str) -> str:
-    """一行一个样本（不含末尾换行），样本内所有换行转义为字面 \\n：
+    """一行一个样本（不含末尾换行），样本内换行/反斜杠按存储层转义：
     "<|im_start|>user\\n问题<|im_end|>\\n<|im_start|>assistant\\n回答<|im_end|>\\n"
-    （对齐 范文集_script.py 的 format_as_line 行式约定）
-    写入时需自行追加真实换行 \\n 作为样本间分隔。"""
-    q = question.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
-    a = answer.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+    （见 chatml_format.py；写入时需自行追加真实换行作为样本间分隔）"""
+    q = escape_text(question)
+    a = escape_text(answer)
     return f"<|im_start|>user\\n{q}<|im_end|>\\n<|im_start|>assistant\\n{a}<|im_end|>\\n"
 
 

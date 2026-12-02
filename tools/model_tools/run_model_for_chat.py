@@ -12,10 +12,13 @@ from tokenizers import Tokenizer  # 引入 tokenizers 库
 import tokenizers
 import rich.markdown
 # 导入模型文件
-config_dir = r"model\config_sft_ca8conv4_synthetic_mix_nano.json"  # SFT 训练时的模型本征配置
-tokenizer_dir = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
-# 权重要与 config 配套：这里默认加载 SFT 产出，否则 SFT 配置 + base 权重只会得到 base 模型的行为
-model_dir = r"model\model_sft_ca8conv4_synthetic_mix_nano.pth"
+# 权重 / config / tokenizer 三者必须同代：新 tokenizer（261201）的 token id 与旧
+# 词表完全重排，配旧权重的 embedding 查表会静默得到无意义输出。
+config_dir = r"model\config_dense_flash_ca8conv4_261201.json"  # 与下方权重同代的 base 配置
+tokenizer_dir = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
+# 权重要与 config 配套。当前只训完 base（pretrain），SFT 尚未产出可用权重；
+# SFT 完成后改成对应的 model_*_sft_*.pth / config_*sft*.json 即可。
+model_dir = r"model\model_dense_flash_ca8conv4_261201.pth"
 
 with open(config_dir, 'r', encoding='utf-8') as f:
     config = json.load(f)
@@ -130,9 +133,9 @@ def trim_history(h: list, budget: int) -> list:
 
 
 def build_prompt(h: list) -> str:
-    """把多轮历史拼成 ChatML 格式 prompt（字面 \\n 对齐 SFT 数据格式）。"""
-    parts = [f"<|im_start|>{role}\\n{text}<|im_end|>\\n" for role, text in h]
-    parts.append("<|im_start|>assistant\\n")
+    """把多轮历史拼成 ChatML 格式 prompt（真实换行，与保留换行的 tokenizer 对齐）。"""
+    parts = [f"<|im_start|>{role}\n{text}<|im_end|>\n" for role, text in h]
+    parts.append("<|im_start|>assistant\n")
     return "".join(parts)
 
 
@@ -163,8 +166,8 @@ while True:
         else:
             history.clear()
             if INSTURCT_MODE:
-                # 字面 \n 对齐 SFT 数据格式（tokenizer 把真实换行归为 <|unk|>）
-                prompt = f"<|im_start|>user\\n{start}<|im_end|>\\n<|im_start|>assistant\\n"
+                # 真实换行对齐 SFT 训练数据（tokenizer 已保留换行）
+                prompt = f"<|im_start|>user\n{start}<|im_end|>\n<|im_start|>assistant\n"
             else:
                 prompt = start
         print("\r", end="")
@@ -183,9 +186,10 @@ while True:
         ans_raw = tokenizer.decode(
             tokenizer.encode(raw_ans).ids[prompt_n:], skip_special_tokens=False
         )
-        ans = ans_raw.replace("\\n", "\n")
+        # 生成结果已是真实文本（含真实换行），无需再做转义还原
+        ans = ans_raw
         if MULTI_TURN and INSTURCT_MODE:
-            # 历史保存字面 \n（与 SFT 训练格式一致），显示时才替换为真实换行
+            # 历史保存真实文本（与新 tokenizer 的训练格式一致）
             history.append(("assistant", ans_raw))
         # rich.print("---")
         ans = rich.markdown.Markdown(f"---\nuser: {start}\n\n{ans}")

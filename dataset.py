@@ -1,6 +1,7 @@
 import torch
 import collections
 from utils import DebugTimer
+from chatml_format import unescape_text
 from tqdm import tqdm
 import tokenizers
 import json
@@ -257,7 +258,7 @@ class PretrainTokenIDDataset(torch.utils.data.Dataset):
           （这正是「正文后首个 EOS」，旧实现里它会被当成 pad 清零）
         - 若末尾 token 本身是 EOS（它没有下一个预测位），无从补，保持原样
         - 左填充（旧兼容路径）不满足上述前提，退回纯按值判定
-        __getitem__ 直接复用本函数的返回值（不再切片），保证训练与测试口径一致。
+        __getitem__ 取本函数返回值的 [:-1]（末位没有预测目标），与 outputs 等长。
         """
         n = len(raw_ids)
         mask = self._create_loss_mask(raw_ids, padding_value=self.pad_value)
@@ -306,8 +307,10 @@ class PretrainTokenIDDataset(torch.utils.data.Dataset):
         outputs = raw_tensor[1:].contiguous()    # length = seq_max_len
 
         # 生成 loss mask（对应 output 位置，mask[i] 预测 raw[i+1]）：
-        # 统一由 _create_mask_from_ids 产出，避免两处口径不一致
-        mask = self._create_mask_from_ids(raw_tensor.tolist())
+        # 统一由 _create_mask_from_ids 产出，避免两处口径不一致。
+        # 该函数返回长度 = len(raw) = seq_max_len+1，末位无对应目标（函数内已置 0），
+        # 必须切掉才能与 inputs/outputs 的 seq_max_len 对齐，否则训练时 shape 不匹配。
+        mask = self._create_mask_from_ids(raw_tensor.tolist())[:-1]
         mask_tensor = torch.tensor(mask, dtype=torch.float32)
 
         return (inputs, outputs, mask_tensor)
@@ -318,9 +321,14 @@ class SFTTextDataset(torch.utils.data.Dataset):
     SFT（指令微调）数据集：基于 PretrainTextDataset 流式索引改造，
     接口对齐 PretrainTokenIDDataset（返回 inputs/outputs/mask 三元组）。
 
-    数据格式（未预分词 ChatML，两种写法都支持）：
-    - 单行完整对话："<|im_start|>user\\n...<|im_end|>\\n<|im_start|>assistant\\n...<|im_end|>"
-    - 消息级真实换行（一行一条消息），自动按对话结构合并为样本
+    数据格式（一行一个样本，样本内转义）
+    ------------------------------------
+    - 文件里样本内部换行写成字面 ``\\n``（反斜杠+n），字面反斜杠写成 ``\\\\``
+    - 读取时由 ``chatml_format.unescape_text`` 还原成**真实字符**再 tokenize
+    - 存储转义只是为了让「一行一个样本」的行偏移索引成立，与模型语义无关
+    - ``_build_sample_index`` 严格按行切分，不再跨行合并（旧状态机会把以 user
+      结尾的残缺行并进下一行，拼出上千 token 的样本）
+
     样本切分规则：上个 assistant 回合以 <|im_end|> 闭合后，出现 <|im_start|> 即
     开始新样本。注意：文本流没有对话边界标记，消息级换行的多轮对话会在第一个
     assistant 回答后拆成多个单轮样本（对 SFT 训练无害，每个片段仍是完整对话）；
@@ -349,10 +357,9 @@ class SFTTextDataset(torch.utils.data.Dataset):
         padding_side: str = "right",
         pad_value: int = 0,
         shuffle_seed: Optional[int] = None,
-        # 字面 \n（backslash+n）：SFT 数据文件用字面 \n 做消息分隔，
-        # tokenizer 的 ByteLevel 预分词器会把真实换行(0x0A)归为 <|unk|>(id=3)，
-        # 因此必须用字面 \n 才能正确匹配 assistant 前缀并保留有意义的 token
-        assistant_prefix: str = "<|im_start|>assistant\\n",
+        # 真实换行（0x0A）作为消息分隔符：tokenizer 必须是「保留换行」重训版本，
+        # 换行编码为独立 token Ċ。存储层的字面 \n 在 __getitem__ 里已还原。
+        assistant_prefix: str = "<|im_start|>assistant\n",
         mark_special_tokens: bool = True,
     ):
         super().__init__()
@@ -362,14 +369,29 @@ class SFTTextDataset(torch.utils.data.Dataset):
         self.padding_side = padding_side
         self.pad_value = pad_value
         self.mark_special_tokens = mark_special_tokens
+        self._trunc_warned = False
+
+        # 换行能力检查：旧 tokenizer 没有 Ċ，真实换行会退化成 <|unk|>（解码为空），
+        # 导致 assistant 前缀匹配失败、mask 全 0 且 loss 照降——必须在构建期拦下。
+        nl_ids = self.tokenizer.encode("\n").ids
+        unk_id = self.tokenizer.token_to_id("<|unk|>")
+        if len(nl_ids) != 1 or nl_ids[0] == unk_id:
+            raise RuntimeError(
+                f"tokenizer 不支持真实换行：encode('\\n')={nl_ids} "
+                f"{self.tokenizer.encode(chr(10)).tokens}。\n"
+                f"请用 train_tokenizer.py 重训一个保留换行的 tokenizer，"
+                f"并把 TrainingConfig.tokenizer_dir 指向它。"
+            )
+        self.nl_ids = np.asarray(nl_ids, dtype=np.int64)
 
         # 预计算特殊 token id 序列（mask 生成时做子序列匹配）
         self.im_start_ids = np.asarray(
             self.tokenizer.encode("<|im_start|>").ids, dtype=np.int64)
         self.im_end_ids = np.asarray(
             self.tokenizer.encode("<|im_end|>").ids, dtype=np.int64)
-        # 锚点（不含结尾字面 "\n"），用于定位 assistant 回合；见 _find_answer_spans
-        self.msg_sep = "\\n"
+        # 消息分隔符 = 真实换行（tokenizer 的 Split 预分词器把 [\r\n]+ 隔离，
+        # 因此换行必然是独立 token，前缀匹配不会跨 token 合并）
+        self.msg_sep = "\n"
         _head = (assistant_prefix[:-len(self.msg_sep)]
                  if assistant_prefix.endswith(self.msg_sep) else assistant_prefix)
         self._prefix_has_sep = _head != assistant_prefix
@@ -389,64 +411,29 @@ class SFTTextDataset(torch.utils.data.Dataset):
             self.set_permute_seed(shuffle_seed)
 
     def _build_sample_index(self, downsample: float):
-        """按 ChatML 结构切分对话样本。downsample 语义（对齐 generate_dataset_v3）：
+        """按行切分样本：新存储格式约定「一行 = 一条完整对话」。
+
+        downsample 语义（对齐 generate_dataset_v3）：
         - (0, 1): 降采样，随机抽取该百分比的行
         - 1     : 不采样，全量
         - > 1   : 重复（repeat）int(downsample) 次
-        切分规则（状态机）：上一个 assistant 回合 <|im_end|> 闭合后，
-        一旦出现 <|im_start|> 即开始新样本；否则内容并入当前样本
-        （兼容单行完整对话与消息级真实换行两种格式）。
+
+        旧实现用 ChatML 状态机跨行合并：只有「上一行最后一个角色是 assistant」
+        才切新样本。数据里存在以 user 结尾的残缺行，会被并入下一行，拼出
+        上千 token 的样本（实测 132 条，最长 2082 token），训练端左截断后
+        丢掉 user 提示。现在存储格式已明确一行一样本，这里只按行偏移切分。
+        只存字节偏移，不读内容。
         """
         samples = []
-        last_pos = 0
-        cur_start = -1
-        cur_ended = False  # 当前样本最近一个 assistant 回合是否已闭合
-        last_role = None   # 样本内最近一条消息的角色（跨行有效）
         # 二进制模式：字节偏移跨 open 安全（文本模式 tell/seek 是代理值,重开文件会错位）
-        start_mark = "<|im_start|>".encode("utf-8")
-        assistant_mark = "<|im_start|>assistant".encode("utf-8")
-        user_mark = "<|im_start|>user".encode("utf-8")
-        system_mark = "<|im_start|>system".encode("utf-8")
         with open(self.data_dir, "rb") as f:
             while True:
                 pos = f.tell()
                 line = f.readline()
                 if not line:
                     break
-                last_pos = f.tell()
-                is_start = start_mark in line
-                # 行内消息闭合状态由行内最后一条消息角色（last_role）驱动，
-                # 与行是否以 <|im_end|> 结尾无关：
-                # 截断产生的未闭合行（assistant 头无 im_end）也视为闭合，若并入
-                # 后续行会拼成超长样本，左截断会把开头 <|im_start|> 切掉、结构残破；
-                # 独立成样本时 _build_sft_mask 对无 im_end 的回答有"算到序列末尾"兜底。
-                if cur_start < 0:
-                    cur_start = pos
-                elif is_start and cur_ended:
-                    # 上一个 assistant 回合已闭合，本行开启新消息 → 新对话样本
-                    samples.append((cur_start, pos))
-                    cur_start = pos
-                    cur_ended = False
-                # 行内角色：取行内最后一个 <|im_start|> 之后的消息角色（覆盖跨行状态）
-                if is_start:
-                    seg = line[line.rfind(start_mark):]
-                    if seg.startswith(assistant_mark):
-                        last_role = "assistant"
-                    elif seg.startswith(user_mark):
-                        last_role = "user"
-                    elif seg.startswith(system_mark):
-                        last_role = "system"
-                    else:
-                        last_role = "other"
-                # 最近一条消息是 assistant 即视为回合已闭合：
-                # 下一行出现任何 <|im_start|> 消息（包括 user 行）都会触发上面的切分，
-                # 因此消息级换行的多轮对话在每个 assistant 回合后即拆成单轮样本。
-                # 该行为与类文档字符串一致，是数据无对话边界标记下的已知妥协
-                # （切分后 cur_ended 复位，不会出现"合并多轮"）。
-                if last_role == "assistant":
-                    cur_ended = True
-        if cur_start >= 0:
-            samples.append((cur_start, last_pos))
+                if line.strip():
+                    samples.append((pos, f.tell()))
 
         if downsample < 1:
             samples = random.sample(samples, max(1, int(len(samples) * downsample)))
@@ -455,8 +442,8 @@ class SFTTextDataset(torch.utils.data.Dataset):
         self.samples = samples
 
         # ---- 静默失效保护：确认数据格式与 SFT mask 约定一致 ----
-        # SFT mask 依赖「字面反斜杠-n」匹配 assistant 前缀；若数据误用真实换行(0x0A)，
-        # tokenizer 的 ByteLevel 会将其归为 <|unk|>(id=3)，前缀永远匹配不上 →
+        # SFT mask 依赖「助手前缀 + 换行 token」定位回答正文。若数据/分词器不匹配
+        # （例如存储层没还原转义、或 tokenizer 缺换行 token），前缀永远匹配不上 →
         # 每个样本回答正文 mask 全 0 → 模型只训到结构特殊 token（灾难性且静默）。
         # 构建期即拦下，避免 loss 照降、人看不出。
         prefix = self.assistant_prefix_ids
@@ -479,7 +466,8 @@ class SFTTextDataset(torch.utils.data.Dataset):
             s, e = self.samples[si]
             with open(self.data_dir, "rb") as f:
                 f.seek(s)
-                txt = f.read(e - s).decode("utf-8", errors="ignore")
+                txt = unescape_text(
+                    f.read(e - s).decode("utf-8", errors="ignore").rstrip("\r\n"))
             ids = np.asarray(self.tokenizer.encode(txt).ids, dtype=np.int64)
             # 用训练实际使用的定位逻辑自检（而不是完整 prefix 匹配），
             # 保证「抽检通过」== 「回答正文真的有 loss」
@@ -490,8 +478,9 @@ class SFTTextDataset(torch.utils.data.Dataset):
         if hit == 0:
             raise RuntimeError(
                 f"SFT mask 自检失败：抽检 {K} 个样本中 0 个能匹配到 assistant 前缀 "
-                f"{prefix.tolist()}。极可能是数据用了真实换行而非字面 '\\n'。"
-                f"请确认 {self.data_dir} 的消息分隔符为字面反斜杠-n。"
+                f"{prefix.tolist()}。\n"
+                f"请检查：1) {self.data_dir} 是否用 chatml_format 转义存储；"
+                f"2) tokenizer 是否为保留换行的重训版本（换行必须是独立 token）。"
             )
         if hit < K:
             print(
@@ -581,44 +570,24 @@ class SFTTextDataset(torch.utils.data.Dataset):
         return np.flatnonzero((windows == sub).all(axis=1))
 
     def _skip_msg_sep(self, seq: np.ndarray, p: int) -> int:
-        """从下标 p 起消费字面消息分隔符 "\\n"（反斜杠+n），返回回答首个 token 下标。
+        """从下标 p 起消费消息分隔符（真实换行 token），返回回答首个 token 下标。
 
-        BBPE 合并的三种情况：
-        - ['\\', 'n']      两 token：两个 token 都属于分隔符，返回其后的下标
-        - ["n这"]          单 token 跨边界（含分隔符尾字符 + 回答首字符）：
-                           返回该 token 下标，把它计入回答正文（宁可多算 1 个
-                           字符，也不能因为格式瑕疵让整轮回答丢掉 loss）
-        - 无匹配           数据未按约定带字面分隔符 / 解码异常：返回 p（不跳过），
-                           由调用方按「锚点之后即回答正文」兜底
+        tokenizer 的 Split 预分词器把 [\\r\\n]+ 隔离成独立 pre-token，ByteLevel
+        再映射为 Ċ/č，因此换行必然是**独立单 token**，不会与相邻字符合并
+        （旧的字面 `\\n` 方案会让分隔符尾字符 'n' 并进回答首字符，实测约 20%
+        的回合因此丢失 loss）。这里做精确匹配，匹配不上则返回 p 走兜底。
         """
-        n = len(seq)
-        sep = self.msg_sep
-        dec = ""
-        while p < n:
-            piece = self.tokenizer.decode([int(seq[p])], skip_special_tokens=False)
-            if not piece:
-                break
-            cand = dec + piece
-            if len(cand) <= len(sep) and sep.startswith(cand):
-                dec = cand
-                p += 1
-                if dec == sep:
-                    return p
-                continue
-            if cand.startswith(sep):
-                return p
-            break
+        m = len(self.nl_ids)
+        if m and p + m <= len(seq) and np.array_equal(seq[p:p + m], self.nl_ids):
+            return p + m
         return p
 
     def _find_answer_spans(self, seq: np.ndarray):
         """返回所有 assistant 回合回答正文的 (start, end) 下标区间（end 不含 <|im_end|>）。
 
-        不能直接用完整 assistant_prefix_ids 做子序列匹配：prefix 以字面 "\\n" 结尾，
-        而 BBPE 会把结尾的 'n' 与回答首字符合并成一个 token（如 "n这"），此时
-        [<|im_start|>, assistant, '\\', 'n'] 这 4 个 token 在序列里根本不存在，
-        整轮回答会静默丢掉 loss（实测约 20% 的回合命中失败，且 loss 照常下降）。
-        因此：用不含分隔符的锚点 <|im_start|>assistant 定位回合，再用
-        _skip_msg_sep 消费分隔符得到正文起点。
+        用锚点 <|im_start|>assistant 定位回合，再用 _skip_msg_sep 消费换行 token
+        得到正文起点。换行独立成 token 后，锚点也可以直接包含换行，两种写法等价；
+        这里保留「锚点 + 精确跳过」的写法，便于未来更换分隔符。
         """
         spans = []
         anchor = self.assistant_head_ids
@@ -643,8 +612,6 @@ class SFTTextDataset(torch.utils.data.Dataset):
         - <|im_start|> / 角色词 / 分隔符 = 0：对齐 Qwen 最新版 ChatML，
           只有 content 是训练目标，格式化前缀不是
         - user/system 内容、pad = 0
-        回答正文起点的定位见 _find_answer_spans（锚点不含结尾字面 "\\n"，
-        因为 BBPE 会把该 'n' 与回答首字符合并，详见该函数说明）。
         多轮对话：每个 assistant 段分别处理；
         无 <|im_end|> 时以序列末尾兜底（末尾可能是被截断的回答）。
         """
@@ -681,15 +648,26 @@ class SFTTextDataset(torch.utils.data.Dataset):
         # 二进制模式按字节偏移读取（与索引构建一致，跨 open 安全）
         with open(self.data_dir, "rb") as f:
             f.seek(start)
-            text = f.read(end - start).decode("utf-8", errors="ignore").strip()
+            raw = f.read(end - start).decode("utf-8", errors="ignore")
+        # 只去掉存储层的行分隔符 CR/LF，**不要 strip 内容里的首尾空格**：
+        # 内容换行在存储层是转义的字面 \n，真实 CR/LF 只可能是文件行分隔符。
+        # 旧版 strip() 会吃掉内容尾部空格，改变 BPE 合并结果，token 数可能从
+        # 769 涨到 770（实测 19 条），训练端再左截断就会丢掉 user 提示。
+        text = unescape_text(raw.rstrip("\r\n"))
         if not text:
             # 空样本兜底：用 assistant 前缀而非 <|endoftext|>（id=0=pad，
             # _build_sft_mask 末尾 mask[seq==pad]=0 会把整个 mask 清零，
             # 导致样本静默零贡献）
-            # 必须用字面 \n（与 assistant_prefix 一致）：真实换行(0x0A)会被
-            # tokenizer 编码为 <|unk|>(id=3)，前缀匹配不上、兜底 mask 失效
-            text = "<|im_start|>assistant\\n"
+            text = "<|im_start|>assistant\n"
         ids = self.tokenizer.encode(text).ids
+        if len(ids) > self.seq_max_len + 1 and not self._trunc_warned:
+            print(
+                f"[SFT 警告] 样本 token 数 {len(ids)} > {self.seq_max_len + 1}，"
+                f"将被左截断（会丢掉开头的 user 提示）。"
+                f"请检查 generate_dataset_sft.py 的 MAX_TOKENS 是否与 "
+                f"seq_max_len={self.seq_max_len} 对齐。"
+            )
+            self._trunc_warned = True
 
         # 在完整序列上生成 mask，再与 ids 同步截断+pad：
         # 否则左截断切掉 assistant 前缀后，回答正文会失去 loss 标记

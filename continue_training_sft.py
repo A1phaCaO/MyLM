@@ -30,27 +30,30 @@ class TrainingConfig:
     + bf16 AMP + torch.compile + checkpoint 自动清理/断点续训）"""
 
     # 数据配置
-    # SFT 数据：每行 = 一段 ChatML 对话（未预分词），格式示例：
+    # SFT 数据：每行 = 一段 ChatML 对话，样本内部换行以字面 \n 转义存储
+    # （见 chatml_format.py），SFTTextDataset 读取时还原为真实换行：
     #   "<|im_start|>user\n问题内容<|im_end|>\n<|im_start|>assistant\n回答内容<|im_end|>\n"
-    data_dir: str = r"data\data_sft_synthetic_mix768.txt"
-    tokenizer_dir: str = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
-    model_save_dir: str = r"model\model_sft_ca8conv4_synthetic_mix_nano.pth"
+    data_dir: str = r"data\data_sft_synth_mix_768v2.txt"
+    # 必须是「保留换行」重训的 tokenizer（换行 = 独立 token Ċ）。
+    # 旧 tokenizer（07-23 版）没有换行 token，SFTTextDataset 会直接报错。
+    tokenizer_dir: str = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
+    model_save_dir: str = r"model\model_dense_flash_ca8conv4_sft_261201.pth"
     ckpt_save_dir: str = r"ckpt\sft_ckpt.pth"
-    config_save_dir: str = r"model\config_sft_ca8conv4_synthetic_mix_nano.json"
-    log_dir: str = r"logs/sft/" +"sft_ca8conv4_synthetic_mix_nano_"+ time.strftime("%y%m%d-%H%M")
+    config_save_dir: str = r"model\config_flash_sft_261201.json"
+    log_dir: str = r"logs/sft/" +"sft_261201_"+ time.strftime("%y%m%d-%H%M")
     padding_side: str = "right"   # 右 pad：左截断保留回答尾部 + pad 加在尾部，
     #                                 causal mask 天然隔离 pad，不再依赖 seq_mask 零假设
 
     # 训练参数
     seed: int = 42
-    epochs: int = 2
+    epochs: int = 1
     batch_size: int = 16
-    batch_acceleration: int = 2
+    batch_acceleration: int = 4
     dataset_downsample: float = 1   # (0,1)=降采样, 1=全量, >1=重复（SFTTextDataset 语义）
     valset_rate: float = 0.01
     val_interval_step: int = 300
-    seq_max_len: int = 768   # 结构对齐终版 pretrain（256），SFT 扩到 512
-    #                            （加载时过滤 RoPE buffer 形状失配）
+    seq_max_len: int = 768   # pretrain 为 384，SFT 扩到 768（2x）
+    #                            （加载时过滤 RoPE buffer 形状失配，重建为 768）
     use_compile: bool = True
     compile_mode: str = "default"
     # compile 时是否将 MoE 层排除在外（已过时，保持默认 False）
@@ -58,21 +61,21 @@ class TrainingConfig:
 
     # 优化参数（SFT 微调远小于 pretrain 的 4e-3）
     learning_rate: float = 2e-4
-    min_learning_rate: float = 2e-5   # WSD 衰减到峰值 LR 的 50%（若需按项目约定衰减到 10% 改为 1e-5）
+    min_learning_rate: float = 2e-5   # WSD 衰减到峰值 LR 的 10%（2e-5 / 2e-4）
     lr_decay_start_rate: int = 0.8    # 最后 20% 步数线性衰减
-    warmup_steps: int = 4
+    warmup_steps: int = 5
     use_amp: bool = True
 
     model_args = MyLMArgs(
         # 架构与 pre_train.py 终版 model_args 完全一致（dense + ca8/conv4），
         # 仅 seq_max_len 与 dropout 按 SFT 口径调整
-        d_model=512,
+        d_model=384,
         latent_moe=False,
         d_latent=256,
-        d_inner=int(((512 * (8 / 3)) // 64) * 64),  # =1024
-        d_head=128,
+        d_inner=int(((384 * (8 / 3)) // 64) * 64),  # =1024
+        d_head=96,   # 必须与 pre_train.py / pretrain 权重一致（384/96=4 头）
         n_heads=None,
-        n_layers=8,
+        n_layers=6,
         vocab_size=None,
         seq_max_len=seq_max_len,
         use_moe=False,
@@ -97,7 +100,7 @@ class TrainingConfig:
     dataset_shuffle_seed: Optional[int] = 42
 
     # SFT 特有：从 pretrain 权重开始微调（纯权重文件或完整 checkpoint 均可）
-    train_from: Optional[str] = r"model\model_dense_ca8conv4_261007.pth"
+    train_from: Optional[str] = r"model\model_dense_flash_ca8conv4_261201.pth"
 
 
 class SFTTrainer(PreTrainer):
@@ -193,8 +196,32 @@ class SFTTrainer(PreTrainer):
             k.replace("module.", "").replace("_orig_mod.", ""): v
             for k, v in state_dict.items()
         }
+        # 裸模型上过滤/加载：self.model 是 torch.compile 的 OptimizedModule，
+        # 其 state_dict 键带 _orig_mod. 前缀，与剥离前缀后的 checkpoint 键不一致
+        # （否则全部键被剔除，权重一个都加载不上，等价于随机初始化）。
+        model = getattr(self.model, "_orig_mod", self.model)
+        model_sd = model.state_dict()
+
+        # 词表一致性硬检查：新旧 tokenizer 的 vocab_size 不同会让
+        # token_embedding.weight / head.weight 形状失配，被下面的 shape 过滤
+        # 静默丢掉 → embedding/head 随机初始化，loss 长期停在 ln(V) 附近。
+        # 必须显式报错，避免拿旧 tokenizer 的 pretrain 权重微调新 tokenizer 模型。
+        vocab_mismatch = [
+            k for k in ("token_embedding.weight", "head.weight")
+            if k in state_dict and k in model_sd
+            and tuple(model_sd[k].shape) != tuple(state_dict[k].shape)
+        ]
+        if vocab_mismatch:
+            raise RuntimeError(
+                f"checkpoint 词表与当前 tokenizer 不一致：{vocab_mismatch}\n"
+                f"  checkpoint: {[tuple(state_dict[k].shape) for k in vocab_mismatch]}\n"
+                f"  当前模型 : {[tuple(model_sd[k].shape) for k in vocab_mismatch]}\n"
+                f"请用配套新 tokenizer 重训的 pretrain 权重，并更新 "
+                f"TrainingConfig.train_from / resume_from。"
+            )
+
         # 剔除 shape 不匹配的键：典型是 RoPE 的 cos_cached/sin_cached，
-        # 尺寸随 seq_max_len 变化（pretrain 256 → SFT 512），load_state_dict
+        # 尺寸随 seq_max_len 变化（pretrain 384 → SFT 768）。load_state_dict
         # 对 size mismatch 无论 strict 与否都会抛异常（权重整体加载失败 =
         # 模型保持随机初始化，loss 会接近 ln(vocab)）。剔除后模型保留
         # 自己初始化的大尺寸缓冲（值由位置公式决定，与训练无关）。
@@ -202,8 +229,6 @@ class SFTTrainer(PreTrainer):
         # 是 torch.compile 的 OptimizedModule，其 state_dict 键带 _orig_mod.
         # 前缀，与剥离前缀后的 checkpoint 键不一致（否则全部键被剔除，权重
         # 一个都加载不上，等价于随机初始化）。
-        model = getattr(self.model, "_orig_mod", self.model)
-        model_sd = model.state_dict()
         state_dict = {
             k: v for k, v in state_dict.items()
             if k in model_sd and model_sd[k].shape == v.shape
@@ -263,8 +288,8 @@ class SFTTrainer(PreTrainer):
         采样超参与 run_model_for_state.py 对齐（temperature/top_k/top_p/
         repetition_penalty/frequency_penalty），保证训练 val 与推理一致。"""
         self.model.eval()
-        # 字面 \n 对齐 SFT 数据格式（tokenizer 把真实换行归为 <|unk|>）
-        prompt = f"<|im_start|>user\\n{start}<|im_end|>\\n<|im_start|>assistant\\n"
+        # 真实换行对齐 SFT 训练数据格式（tokenizer 已保留换行，Ċ 为独立 token）
+        prompt = f"<|im_start|>user\n{start}<|im_end|>\n<|im_start|>assistant\n"
         im_end_id = self.tokenizer.token_to_id("<|im_end|>")
         ans = self.generator.generate(
             start_token=prompt,

@@ -6,7 +6,7 @@ import random
 import numpy as np
 
 # 加载tokenizer
-TOKENIZER_PATH = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
+TOKENIZER_PATH = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
 tokenizer = Tokenizer.from_file(TOKENIZER_PATH)
 
 # 通过字典形式定义路径和对应的采样比率（sample_rate）
@@ -37,8 +37,8 @@ SPLIT_SYMBOL = (
     "?",
 )
 SPLIT_FROM_SYMBOL = False
-OUTPUT_PATH = r"data/large_data384v1.npy"
-# 输出 dtype：默认 uint16（vocab=7160 ≪ 65535），未来词表扩张到 >65535 时改 np.int32
+OUTPUT_PATH = r"data/large_data384v2.npy"
+# 输出 dtype：默认 uint16（v2 词表约 7.2k，远小于 65535），未来词表扩张到 >65535 时改 np.int32
 OUTPUT_DTYPE = np.uint16
 SHUFFLE = True  # 按BATCH_SIZE进行随机打乱
 # BOS/EOS 配置常量（可修改）
@@ -72,6 +72,18 @@ assert _vocab_size <= _max_id, (
     f"vocab_size={_vocab_size} 超过 {OUTPUT_DTYPE} 上限 {_max_id}，请改用 np.int32"
 )
 print(f"dtype 安全检查通过：vocab_size={_vocab_size}, {OUTPUT_DTYPE} 上限={_max_id}")
+
+# 换行能力检查：tokenizer 必须能把真实换行表示成单个非 UNK token。
+# 旧 tokenizer 训练时 strip 掉了换行，词表无 Ċ，真实换行会变成 <|unk|>
+# 并在 decode 时变成空串（内容静默消失）。这里提前拦下，避免生成一份
+# 换行全部丢失的预训练数据。
+_nl = tokenizer.encode("\n")
+_unk_id = tokenizer.token_to_id("<|unk|>")
+assert len(_nl.ids) == 1 and _nl.ids[0] != _unk_id, (
+    f"tokenizer 不支持真实换行（encode('\\n')={_nl.ids} {_nl.tokens}）。"
+    f"请用 train_tokenizer.py 重新训练，并更新 TOKENIZER_PATH。"
+)
+print(f"换行检查通过：'\\n' -> {_nl.tokens} (id={_nl.ids[0]})")
 
 
 def get_sampled_size_mb(original_size_mb, sample_rate):
@@ -199,7 +211,10 @@ for INPUT_PATH in path_sample_dict.keys():
         # 按 BATCH_SIZE 批量处理
         for i in tqdm(range(0, len(data_lines), BATCH_SIZE), desc=f"处理 {os.path.basename(INPUT_PATH)}"):
             batch = data_lines[i : i + BATCH_SIZE]
-            batch = [item.strip("\n") for item in batch]
+            # 保留换行：只去掉行尾 CR/LF 再补一个 LF，让模型在预训练阶段
+            # 就见到真实换行（旧版 strip("\n") 会把换行彻底删掉，模型永远
+            # 学不到段落边界，SFT 阶段再补也来不及）。
+            batch = [item.rstrip("\r\n") + "\n" for item in batch]
 
             # 批量编码
             encodings = tokenizer.encode_batch(batch)

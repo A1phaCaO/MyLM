@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
-"""生成 SFT 训练数据：合并多个预处理好的 ChatML 对话文件，输出单文件（每行一个完整对话）。
+"""生成 SFT 训练数据：合并多个预处理好的 ChatML 对话文件，输出单文件（每行一个对话）。
 
 与 generate_dataset_v3.py（pretrain）的差异：
 - 不对对话做固定长度切段：超长对话由 LONG_MODE 切换「截断」/「丢弃」
-  （截断时多轮对话优先在最近的 assistant 回合结束后截断使对话闭合，
-  无法满足时回退头部截断，回答未闭合处由 SFTTextDataset 兜底）
+  （截断时多轮对话优先在最近的 assistant 回合结束后截断使对话闭合；
+   单轮仍超长时在 token 级裁剪并**补一个 <|im_end|>** 使其闭合）
 - 按对话（行）粒度采样 / 去重 / shuffle
 
-产出文件格式（每行一个完整对话）：
-<|im_start|>user\\n...<|im_end|>\\n<|im_start|>assistant\\n...<|im_end|>
+存储格式（一行一个样本，样本内转义）
+====================================
+- 样本内部换行写成字面 ``\\n``（反斜杠+n），字面反斜杠写成 ``\\\\``
+- 读取时由 ``chatml_format.unescape_text`` 还原成真实字符再 tokenize
+- 详见 ``chatml_format.py`` 的分层说明
 
-格式假设：消息分隔符用字面 \\n（反斜杠 n）转义，SFTTextDataset 读取时全局还原
-为真实换行；若正文内容本身含字面 \\n（如代码/数学文本）也会一并被改写，
-这是格式固有歧义，请在预处理侧保证正文不含字面 \\n。
+本脚本内部一律使用**真实文本**（真实换行）做长度统计与截断，
+只在读写文件时做转义/还原——否则 token 计数会把 2 个 token 的 ``\\n``
+当成 1 个换行，把 chunk 切错。
 
 使用：uv run python generate_dataset_sft.py
 然后改 continue_training_sft.py 的 TrainingConfig.data_dir 指向输出文件。
@@ -20,11 +23,17 @@
 """
 import os
 import random
+import sys
+from pathlib import Path
+
 from tqdm import tqdm
 from tokenizers import Tokenizer
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from chatml_format import escape_text, unescape_text  # noqa: E402
+
 # ======================= 配置（可修改） =======================
-TOKENIZER_PATH = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
+TOKENIZER_PATH = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
 
 # 输入：预处理好的 SFT 对话文件（每行一个完整 ChatML 对话）与采样比率
 # sample_rate 含义：
@@ -42,23 +51,28 @@ TOKENIZER_PATH = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
 #     r"train_text\SFT\step_sft_chunk97_zh_sft.txt": 1,
 # }
 SFT_PATH_DICT = {
-    r"train_text\SFT\synthetic_sft.txt": 1,
+    r"train_text\SFT\synthetic_sft_latest.txt": 0.8,
     r"train_text\SFT\step_sft_chunk98_zh_sft.txt": 1,
     r"train_text\SFT\step_sft_chunk97_zh_sft.txt": 1,
+    r"train_text\SFT\step_sft_chunk96_zh_sft.txt": 1,
     # r"train_text\ultrafineweb-l3-mutistyle-cn-part0.txt": 0.007,
     #   ↑ 纯文本无 ChatML 结构，行级混入会被并入相邻对话样本、挤占 assistant
     #     回答并触发左截断；预训练回放应在 batch 层与纯文本数据集混合。
-    # r"train_text\SFT\Infinity-Instruct-Gen-7MCore-00000-of-00015-processed.txt": 1,
+    r"train_text\SFT\Infinity-Instruct-Gen-7MCore-00000-of-00015-processed.txt": 0.8,
 }
-OUTPUT_PATH = r"data/data_sft_synthetic_mix768.txt"  # 输出文件（每行一个完整对话）
+OUTPUT_PATH = r"data/data_sft_synth_mix_768v2.txt"  # 输出文件（每行一个完整对话）
 BATCH_SIZE = 2048  # 批量编码大小
 SEED = 42          # shuffle 随机种子
 SHUFFLE = True     # 全局打乱
 DEDUP = True       # 按对话内容去重（SFT 数据重复率高）
-MAX_TOKENS = 768   # 超长阈值（对齐训练 seq_max_len）
+# 对齐训练端 seq_max_len + 1：SFTTextDataset 内部 pad 到 seq_max_len+1，
+# 再切成 inputs=raw[:-1] / outputs=raw[1:]（各 seq_max_len 长）。
+# 因此一条 769 token 的样本刚好装满 768 长度的模型，没有 pad 浪费；
+# 设成 768 会白丢一个监督位，且会把合法的 769 token 样本误判为超长。
+MAX_TOKENS = 769   # = seq_max_len(768) + 1
 MIN_TOKENS = 8     # 过短阈值，低于则丢弃
 # 超长对话处理方式：
-#   "truncate" : 截断超长对话（多轮对话优先在 assistant 回合后截断，见 TRUNCATE_AT_TURN）
+#   "truncate" : 截断超长对话（多轮优先在 assistant 回合后截断，见 TRUNCATE_AT_TURN）
 #   "drop"     : 直接丢弃
 LONG_MODE = "truncate"
 # 截断方式（仅 LONG_MODE="truncate" 时生效）：
@@ -80,12 +94,40 @@ FILTER_INVALID = False
 
 tokenizer = Tokenizer.from_file(TOKENIZER_PATH)
 TRUNCATE_LONG = LONG_MODE == "truncate"
+IM_END = "<|im_end|>"
+ASSISTANT_HEAD = "<|im_start|>assistant"
+
+# 换行能力检查：tokenizer 必须支持真实换行（单个非 UNK token）
+_nl = tokenizer.encode("\n")
+_unk_id = tokenizer.token_to_id("<|unk|>")
+if len(_nl.ids) != 1 or _nl.ids[0] == _unk_id:
+    raise RuntimeError(
+        f"tokenizer 不支持真实换行（encode('\\n')={_nl.ids} {_nl.tokens}）。"
+        f"请用 train_tokenizer.py 重新训练并更新 TOKENIZER_PATH。"
+    )
+print(f"[tokenizer] '{TOKENIZER_PATH}' 换行 -> {_nl.tokens} (id={_nl.ids[0]})")
 
 
 def split_by_turns(line):
     """按 <|im_start|> 拆出完整回合文本（含前缀标记）。"""
     parts = line.split("<|im_start|>")
     return ["<|im_start|>" + p for p in parts[1:]]
+
+
+def decode_head_safe(enc, budget: int) -> str:
+    """头部截断：把 enc 的前缀 decode 成文本，并保证**重新 encode 后 <= budget**。
+
+    BBPE token 是字节片段，在任意位置切分可能把一个多字节 UTF-8 字符截断，
+    decode 会得到 U+FFFD；该文本再 encode 时 token 数会变多（实测 768 → 770）。
+    训练端 SFTTextDataset 会按 seq_max_len+1 再左截断，开头 user 提示就丢了。
+    这里逐步回退切点，直到往返后的 token 数不超预算。
+    """
+    for k in range(budget, 0, -1):
+        text = tokenizer.decode(enc.ids[:k], skip_special_tokens=False)
+        if len(tokenizer.encode(text).ids) <= budget:
+            return text
+    # 极端兜底：k=1 都不满足时（正常不会发生），取空前缀
+    return ""
 
 
 def truncate_line(line, enc):
@@ -109,10 +151,10 @@ def truncate_line(line, enc):
                     break
                 prefix.append(txt)
                 total += ln
-            if prefix and not prefix[-1].startswith("<|im_start|>assistant"):
+            if prefix and not prefix[-1].startswith(ASSISTANT_HEAD):
                 # 停在了 user 回合 → 回退到上一个 assistant 回合
                 prefix = prefix[:-1]
-            if prefix and prefix[-1].startswith("<|im_start|>assistant"):
+            if prefix and prefix[-1].startswith(ASSISTANT_HEAD):
                 text = "".join(prefix)
                 out = [(text, "turn")]
                 if SPLIT_REMAINDER:
@@ -127,7 +169,8 @@ def truncate_line(line, enc):
                             out.append((rest, "keep"))
                 return out
     # 兜底：头部截断到前 MAX_TOKENS 个 token（保留 <|im_start|> 等特殊标记）
-    return [(tokenizer.decode(enc.ids[:MAX_TOKENS], skip_special_tokens=False), "head")]
+    # 用 decode_head_safe 而不是直接 decode，保证往返后 token 数不超上限
+    return [(decode_head_safe(enc, MAX_TOKENS), "head")]
 
 
 def get_sample_label(sample_rate):
@@ -179,12 +222,13 @@ print(
 print("=" * 120)
 
 # ---------- 读取 + 采样 + 合法性校验 ----------
-all_lines = []  # (来源文件, 行内容)
+# 内部一律用真实文本：读入后立刻 unescape，后续长度统计/截断都基于真实换行
+all_lines = []  # (来源文件, 真实文本)
 line_counts = {}  # 采样后每文件行数
 for INPUT_PATH in SFT_PATH_DICT.keys():
     sample_rate = SFT_PATH_DICT.get(INPUT_PATH, 1)
     with open(INPUT_PATH, "r", encoding="UTF-8", errors="ignore") as data:
-        lines = [l.strip() for l in data]
+        lines = [unescape_text(l.rstrip("\r\n")) for l in data]
     lines = [l for l in lines if l]  # 丢弃空行
 
     if sample_rate < 1:
@@ -200,7 +244,7 @@ for INPUT_PATH in SFT_PATH_DICT.keys():
     # 校验：必须是完整 ChatML 对话（以 im_start 开头且含 assistant 回合）
     if FILTER_INVALID:
         n_before = len(lines)
-        lines = [l for l in lines if l.startswith("<|im_start|>") and "<|im_start|>assistant" in l]
+        lines = [l for l in lines if l.startswith("<|im_start|>") and ASSISTANT_HEAD in l]
         if n_before - len(lines):
             print(f"  !! {n_before - len(lines)} 行不是合法 ChatML 对话，已丢弃")
     all_lines.extend((INPUT_PATH, l) for l in lines)
@@ -222,7 +266,7 @@ if DEDUP:
     print(f"[去重] 移除 {n_before - len(all_lines)} 条重复对话，剩 {len(all_lines)} 条")
 
 # ---------- 超长截断/过滤 + 过短过滤（批量编码统计 token 数） ----------
-kept = []                 # (来源文件, 行内容)
+kept = []                 # (来源文件, 真实文本)
 kept_count = {}           # 每文件最终保留条数
 kept_tokens = {}          # 每文件最终保留 token 数
 long_drop = {}            # 每文件超长丢弃数
@@ -270,6 +314,20 @@ if TRUNCATE_LONG:
 else:
     print(f"[处理] 超长(>{MAX_TOKENS} tok) 丢弃 {n_long} 条，过短(<{MIN_TOKENS} tok) 丢弃 {n_short} 条，保留 {len(kept)} 条")
 
+# ---------- 写出前长度硬校验 ----------
+# 训练端 _pad_pair 的 max_len = seq_max_len+1 = 769，超过就会左截断丢 user 提示。
+# 这里把每条保留样本重新编码一遍，确保写出后重新加载仍在上限内。
+if kept:
+    final_lens = [len(e.ids) for e in tokenizer.encode_batch([l for _, l in kept])]
+    over_len = sum(1 for x in final_lens if x > MAX_TOKENS)
+    print(f"[校验] 写出样本 token 长度 max={max(final_lens)}, "
+          f">{MAX_TOKENS} 的样本={over_len} 条")
+    if over_len:
+        raise RuntimeError(
+            f"仍有 {over_len} 条样本重新编码后超过 MAX_TOKENS={MAX_TOKENS}。"
+            f"训练端会左截断并丢掉 user 提示，请检查 truncate_line 的 decode 往返。"
+        )
+
 # ---------- 处理后最终文件的来源占比展示 ----------
 print("=" * 135)
 print(f"{'文件路径':<42} {'采样后':<7} {'去重drop':<8} {'超长drop':<8} {'过短drop':<8} "
@@ -299,8 +357,8 @@ if SHUFFLE:
     random.Random(SEED).shuffle(kept)
     print(f"[shuffle] seed={SEED}")
 
-# ---------- 写输出 ----------
+# ---------- 写输出（存储层转义：换行 -> 字面 \\n，反斜杠 -> \\\\） ----------
 with open(OUTPUT_PATH, "w", encoding="UTF-8") as f:
-    f.write("\n".join(l for _, l in kept) + "\n")
+    f.write("\n".join(escape_text(l) for _, l in kept) + "\n")
 print(f"完成。输出 {OUTPUT_PATH}：{len(kept)} 条对话，"
       f"{os.path.getsize(OUTPUT_PATH) / 1024 / 1024:.1f}MB")

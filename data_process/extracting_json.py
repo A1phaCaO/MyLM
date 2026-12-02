@@ -1,6 +1,11 @@
 import json
 from tqdm import tqdm
 import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chatml_format import escape_text  # noqa: E402
 
 def extract_content_from_jsonl(file_path, field_name='content'):
     """
@@ -38,4 +43,4 @@ if __name__ == "__main__":
     # 将结果写入文件
     with open(args.output, 'w', encoding='utf-8') as f:
         for content in results:
-            f.write(content.replace('\n', '\\n') + '\n')
+            f.write(escape_text(content) + '\n')

@@ -1,4 +1,4 @@
-﻿import os
+import os
 import subprocess
 import sys
 import glob
@@ -70,24 +70,24 @@ class TrainingConfig:
     """训练配置参数"""
 
     # 数据配置
-    data_dir: str = r"data/large_data384v1.npy"
-    tokenizer_dir: str = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
-    model_save_dir: str = r"model\model_dense_ca8conv4_261007.pth"
+    data_dir: str = r"data/large_data384v2.npy"
+    tokenizer_dir: str = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
+    model_save_dir: str = r"model\model_dense_flash_ca8conv4_261201.pth"
     ckpt_save_dir: str = r"ckpt\ckpt.pth"
-    config_save_dir: str = r"model\config_dense_ca8conv4_261007.json"
-    # log_dir: str = r"logs/" +"dense_ca8conv4_261007_"+ time.strftime("%y%m%d-%H%M")
-    log_dir: str = r"logs/dense_ca8conv4_261007_261007-1320-part6"
+    config_save_dir: str = r"model\config_dense_flash_ca8conv4_261201.json"
+    log_dir: str = r"logs/" +"dense_flash_ca8conv4_261201_"+ time.strftime("%y%m%d-%H%M")
+    # log_dir: str = r"logs/dense_flash_ca8conv4_261201_261201-1320-part6"
     padding_side = "right"
 
     # 训练参数
     seed: int = 42
     epochs: int = 1
-    batch_size: int = 32
-    batch_acceleration: int = 4
-    dataset_downsample: int = 1
+    batch_size: int = 64
+    batch_acceleration: int = 2
+    dataset_downsample: float = 0.8
     valset_rate: float = 0.0008
     val_interval_step: int = 2000
-    seq_max_len = 384   # 对齐 v3 存储长度 257 (=256+1)，loader 零 pad
+    seq_max_len = 384
     use_compile: bool = True
     # "max-autotune" or "default" or "reduce-overhead"
     compile_mode: str = "max-autotune"
@@ -97,8 +97,8 @@ class TrainingConfig:
     exclude_moe_from_compile: bool = False
 
     # 优化参数
-    learning_rate: float = 5e-3
-    min_learning_rate: float = 5e-4  # WSD LRS衰减到峰值LR的10%
+    learning_rate: float = 6e-3
+    min_learning_rate: float = 6e-4  # WSD LRS衰减到峰值LR的10%
     lr_decay_start_rate: int = 0.75  # 最后衰减
     warmup_steps: int = 15
     use_amp: bool = True
@@ -106,13 +106,13 @@ class TrainingConfig:
     model_args = MyLMArgs(
         # 终版架构：取自 arch_test 实验 mylm_dense_half_ca8_conv4_gate_mix_fixed
         # (logs/exp/..._260927-171958)，dense 小模型 + 奇数层窗口压缩注意力
-        d_model=512,
+        d_model=384,
         latent_moe=False,
         d_latent=256,
-        d_inner=int(((512 * (8 / 3)) // 64) * 64),  # =1024
-        d_head=128,
+        d_inner=int(((384 * (8 / 3)) // 64) * 64),  # =1024
+        d_head=96,
         n_heads=None,
-        n_layers=8,
+        n_layers=6,
         vocab_size=None,
         seq_max_len=seq_max_len,
         use_moe=False,
@@ -132,9 +132,9 @@ class TrainingConfig:
     # 更早的每隔 ckpt_keep_stride 个保留 1 个（0 表示不清理）
     ckpt_keep_recent: int = 3
     ckpt_keep_stride: int = 3
-    # 新增参数：断点续训的checkpoint路径
+    # 新增参数：断点续训的checkpoint路径（默认 None = 从头训练；
+    # 续训时示例：r"ckpt\ckpt_epoch_0_step_12001.pth"）
     resume_from: Optional[str] = None
-    resume_from: Optional[str] = r"ckpt\ckpt_epoch_0_step_36001.pth"  # 261005 large 数据训练，17:45 进程被外部清理，从 step 30001 续训
     # 数据集固定种子 shuffle（在 PretrainTokenIDDataset 内部实现，替代 DataLoader
     # 原版 RandomSampler：续训时排列完全由 seed 决定，从已消费位置继续无重复。
     # 置 None 则退回原版 DataLoader shuffle 行为）

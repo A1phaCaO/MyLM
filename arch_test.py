@@ -104,7 +104,7 @@ def build_model(args: MyLMArgs) -> nn.Module:
 class ArchTestConfig:
     # 数据
     data_dir: str = r"data/medium_data256v3.npy"
-    tokenizer_dir: str = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
+    tokenizer_dir: str = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
     padding_side: str = "right"
     dataset_downsample: float = 0.04        # 架构测试默认全量 + max_steps 早停
     valset_rate: float = 0.008        # 验证集比例（配合 max_steps 控制 val 时长）

@@ -9,9 +9,11 @@ from tokenizers import Tokenizer
 import models as m
 
 # 路径常量
-MODEL_DIR = r"model\model_state_0724.pth"
-TOKENIZER_DIR = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
-CONFIG_DIR = r"model\config_0724.json"
+# 权重 / config / tokenizer 三者必须同代：新 tokenizer（261201）的 token id 与旧
+# 词表完全重排，配旧权重的 embedding 查表会静默得到无意义结果。
+MODEL_DIR = r"model\model_dense_flash_ca8conv4_261201.pth"
+TOKENIZER_DIR = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
+CONFIG_DIR = r"model\config_dense_flash_ca8conv4_261201.json"
 TOP_K = 10
 
 

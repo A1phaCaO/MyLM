@@ -17,3 +17,6 @@ data_process/*.jsonl
 # 兜底：防止一次性测试脚本误放仓库根（应放 experiments/，见 AGENTS.md）
 bench_*_tmp.py
 
+# 原始 TensorBoard 标量 dump（可由 experiments/sft_tb_dump.py 重新生成，不必入库）
+experiments/results/*_tb_scalars.csv
+
