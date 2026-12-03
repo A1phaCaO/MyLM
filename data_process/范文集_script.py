@@ -7,6 +7,10 @@
 
 import re
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chatml_format import escape_text  # noqa: E402
 
 
 def read_raw_text(filepath: str) -> str:
@@ -70,10 +74,10 @@ def has_author_suffix(text: str) -> bool:
 
 
 def format_as_line(text: str) -> str:
-    """将多行文本压缩为单行"""
+    """将多行文本压缩为单行（存储层转义：换行 -> 字面 \\n，反斜杠 -> \\\\）"""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"\n+", "\n", text).strip()
-    return text.replace("\n", "\\n")
+    return escape_text(text)
 
 
 def parse_document(raw_text: str) -> list[str]:

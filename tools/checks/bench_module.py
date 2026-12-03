@@ -55,7 +55,7 @@ from models import (
 # ============================ 常量配置 ============================
 # ---- 形状 / batch（决定 tokens/iter = BATCH x SEQ_LEN；须在 BENCH_TARGETS 之前）----
 BATCH = 64
-SEQ_LEN = 384
+SEQ_LEN = 512
 D_MODEL = 512
 D_INNER = 1344
 VOCAB_SIZE = 7160        # 仅 model 用（tokenizer 实际保存大小）
@@ -86,6 +86,7 @@ def default_args() -> MyLMArgs:
         vocab_size=VOCAB_SIZE, seq_max_len=SEQ_LEN,
         n_experts=8, n_experts_per_tok=2, moe_capacity=1.25,
         attn_bias=True, dropout=0.05, base_init_std=0.02,
+        d_conv=4,
     )
 
 
@@ -109,9 +110,9 @@ def moe_layer(args):
 BENCH_TARGETS = [
     # 直接传对象: 名字自动取类名, 输入按类型给默认(MyLM 用 ids, 其余用 hidden)
     # MoEFFN(default_args()),
-    # Attention(default_args(), use_gate=False),
-    # CompressedAttention(default_args(), compress_ratio=8),
-    MoEFFN(default_args()),  # 现役: 模型内所有 MoE 均用它
+    Attention(default_args(), use_gate=False),
+    CompressedAttention(default_args(), compress_ratio=8),
+    # MoEFFN(default_args()),  # 现役: 模型内所有 MoE 均用它
     # FFN(default_args()),
     # RMSNorm(default_args().d_model),                     # 已弃用的旧手写实现（对照用）
     # torch.nn.RMSNorm(default_args().d_model, eps=1e-6),  # 现役：模型内所有 norm 均用它
@@ -285,6 +286,25 @@ def bench_module(spec, device: torch.device) -> dict:
     def backward(out):
         first_tensor(out).sum().backward()
 
+    def ensure_grad_buffers():
+        """在 CUDAGraph 捕获之外预分配稳定的 .grad 缓冲（口径同 pre_train.py）。
+
+        torch.compile 的 cudagraph 模式下，若 .grad 在捕获的 backward 里首次分配，
+        后续 replay 会复用同一块显存，访问时即报 "gradient tensor ... overwritten
+        by a subsequent run"。因此必须在任何编译后的 backward 之前分配好，并且
+        全程只用 set_to_none=False，不能把缓冲置回 None。
+        """
+        for p in params:
+            if p.requires_grad and p.grad is None:
+                p.grad = torch.zeros_like(p)
+        if INPUT_REQUIRES_GRAD:
+            for t in inputs:
+                if isinstance(t, torch.Tensor) and t.requires_grad and t.grad is None:
+                    t.grad = torch.zeros_like(t)
+
+    # 必须在 warmup-step（第一次编译 backward）之前完成，否则 .grad 会在图内分配
+    ensure_grad_buffers()
+
     n_params = sum(p.numel() for p in params)
     param_mem = sum(p.numel() * p.element_size() for p in params)
     if isinstance(module, torch.nn.Module):
@@ -300,7 +320,7 @@ def bench_module(spec, device: torch.device) -> dict:
     if USE_COMPILE:
         torch.cuda.synchronize()
         t_compile = -time.perf_counter()
-    # warmup: 触发 compile / MoE MCap 定下 / 梯度缓冲首分配
+    # warmup: 触发 compile / MoE MCap 定下（梯度缓冲已在上面预分配）
     for _ in tqdm(range(WARMUP_ITERS), desc=f"[{name}] warmup-FP", leave=False):
         with torch.no_grad():
             forward()
@@ -341,11 +361,14 @@ def bench_module(spec, device: torch.device) -> dict:
 
     # ---- BP: 图已建好, 只计 backward ----
     def clear_grads():
+        # 不能用 set_to_none=True：会让 CUDAGraph 下稳定缓冲失效，下次 backward
+        # 在图内重新分配 .grad 并再次触发 overwritten 报错。
         if isinstance(module, torch.nn.Module):
-            module.zero_grad(set_to_none=True)
+            module.zero_grad(set_to_none=False)
         for p in params:
-            if not isinstance(module, torch.nn.Module) and p.grad is not None:
-                p.grad = None
+            if p.grad is not None:
+                p.grad.zero_()
+        ensure_grad_buffers()  # 兜底: 保证 None 的缓冲被补回图外
 
     clear_grads()
     torch.cuda.empty_cache()
@@ -361,10 +384,7 @@ def bench_module(spec, device: torch.device) -> dict:
     results["bp_peak_mem"] = torch.cuda.max_memory_allocated()
 
     # ---- STEP: FP+BP(+opt) 完整训练步 ----
-    clear_grads()
-    for p in params:  # 预分配梯度缓冲, 口径同 pre_train.py 的 CUDAGraph 约定
-        if p.requires_grad and p.grad is None:
-            p.grad = torch.zeros_like(p)
+    clear_grads()  # 已含梯度缓冲预分配（图外），口径同 pre_train.py
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     step_times, s_fp, s_bp, s_opt = [], [], [], []

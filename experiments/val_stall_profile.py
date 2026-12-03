@@ -41,7 +41,7 @@ import torch.nn.functional as F  # noqa: E402
 
 # ---------------- 常量(与生产口径对应,规模缩小) ----------------
 MINI_DATA = str(ROOT / "data/mini_data192mixen_v3.npy")   # 行宽 193,uint16
-TOKENIZER = str(ROOT / "tokenizer/bbpe_tokenizer_7k_260723_xl.json")
+TOKENIZER = str(ROOT / "tokenizer/bbpe_tokenizer_7k_261201_900M.json")
 SEQ_MAX_LEN = 128          # exp1 用(<=192 存储列)
 SEQ_MAX_LEN_ML = 192       # exp2 模型用(对齐 mini 数据存储列)
 SEED = 42

@@ -24,7 +24,7 @@ uv run python train_tokenizer.py      # 训练 BBPE tokenizer → tokenizer/
 
 ## 目录布局与运行约定
 
-- **仓库根 = 活跃管线**：`pre_train.py`（唯一维护的训练管线）、`continue_training_sft.py`、`models.py`、`dataset.py`、`utils.py`、`generate_dataset_v3.py`、`generate_dataset_sft.py`、`train_tokenizer*.py`、`debug_moe.py`。
+- **仓库根 = 活跃管线**：`pre_train.py`（唯一维护的训练管线）、`continue_training_sft.py`、`models.py`、`dataset.py`、`utils.py`、`chatml_format.py`（ChatML 存储转义/拼接，纯标准库）、`generate_dataset_v3.py`、`generate_dataset_sft.py`、`train_tokenizer*.py`、`debug_moe.py`。
 - `data/` 生成后数据集、`tokenizer/` 被引用的分词器 json（均从仓库根按相对路径引用）、`model/` 权重+推理配置 json、`ckpt/` 训练 checkpoint、`logs/` TensorBoard。这些全在 gitignore（`data/`、`train_text/`、`*.txt`、`*.npy`、`*.log` 等），fresh clone 后需重新生成数据。
 - `tools/checks/`（验证/复现脚本）与 `tools/model_tools/`（推理检查工具）：**从仓库根运行**；引用根模块的脚本靠顶部 `sys.path.insert(0, parents[2])` 引导，移动脚本需保持该深度约定。
 - `debug_moe.py` 不可移动：内部子进程 `python -c "from debug_moe import ..."` 依赖 cwd=仓库根。
@@ -33,7 +33,7 @@ uv run python train_tokenizer.py      # 训练 BBPE tokenizer → tokenizer/
 
 ## 训练管线（`pre_train.py`）
 
-- `TrainingConfig` dataclass 是**唯一配置事实源**（含 `data_dir`/`tokenizer_dir` 路径、`resume_from`）。当前默认：`batch_acceleration=2`、`learning_rate=5e-3`、`min_learning_rate=5e-4`（峰值 10%）、`lr_decay_start_rate=0.75`、`warmup_steps=5`、`dataset_shuffle_seed=42`。
+- `TrainingConfig` dataclass 是**唯一配置事实源**（含 `data_dir`/`tokenizer_dir` 路径、`resume_from`）。当前默认：`batch_acceleration=2`、`learning_rate=6e-3`、`min_learning_rate=6e-4`（峰值 10%）、`lr_decay_start_rate=0.75`、`warmup_steps=15`、`dataset_shuffle_seed=42`。
 - **vocab size 由 tokenizer 自动注入**（`PreTrainer.__init__`），绝不硬编码。
 - 双优化器（都在梯度累积边界 step）：`torch.optim.Muon` 管 2D 权重（embedding/lm_head 除外），`adjust_lr_fn="match_rms_adamw"`；`bnb.optim.adamw.AdamW8bit` 管其余，`betas=(0.85, 0.999)`。
 - LR：WSD（`utils.WarmUpStableDecayLR`），75% 步数后线性衰减至峰值 10%。AMP bf16 autocast（train 和 validate 都显式 `dtype=torch.bfloat16`）+ GradScaler。
@@ -49,8 +49,9 @@ uv run python train_tokenizer.py      # 训练 BBPE tokenizer → tokenizer/
 - DeepNet 残差缩放（o_proj/down_proj/latent_up × `1/sqrt(2*n_layers)`）**烧在 `_reset_parameters` 里**，`MyLMArgs` 没有对应字段。
 - MoE `MoEFFN`：FixedCap 分桶（纯 tensor 操作，compile 友好）、DeepSeek 无辅助 loss 均衡（`expert_bias` buffer）、可选 `latent_moe`；κ=`moe_capacity=1.25`（实测最优）。
 - **显式 padding mask**：`MyLMArgs.pad_id`（默认 0）→ `MyLM.forward` 用 `(ids != pad_id)` 构 4D mask 逐层下传，与 causal mask 相交。旧的 `(x.sum(-1)!=0)` 启发式已废弃（`attn_bias` 下会失效）。`padding_mask=None` = 纯 causal（推理）。
-- Tokenizer：HF BBPE ByteLevel，训练目标 `vocab_size=7168`，**实际保存 7160**（含 6 special）。EOS=`<|endoftext|>`= id 0，同时是 pad token。现役：`tokenizer/bbpe_tokenizer_7k_260723_xl.json`。`train_tokenizer.py` 输入硬编码 `train_text\merged.txt`。
-- SFT（`continue_training_sft.py`，继承 `PreTrainer`）：ChatML，**右 pad + 左截断**（保尾部回答），`SFTTextDataset` 把 id=0 位置 loss mask 置 0；`<|pad|>`(id=2) 仅是保留位。
+- Tokenizer：HF BBPE ByteLevel，训练目标 `vocab_size=7168`，**实际保存 7160**（含 6 special）。EOS=`<|endoftext|>`= id 0，同时是 pad token。现役：`tokenizer/bbpe_tokenizer_7k_261201_900M.json`（**保留真实换行**，换行是独立 token `Ċ`/id 204；旧 07-23 版无换行 token，已不兼容）。`train_tokenizer.py` 与 `train_tokenizer_custom.py` 输入均为 `data/tokenizer_data.txt`（`data_process/pack_txt.py` 产出，约 900M token）。
+- SFT 数据存储层（`chatml_format.py`）：一行一个样本，样本内真实换行写成字面 `\n`、字面反斜杠写成 `\\`；`SFTTextDataset` 读入时 `unescape_text` 还原为真实换行再 tokenize。
+- SFT（`continue_training_sft.py`，继承 `PreTrainer`）：ChatML，**右 pad + 左截断**（保尾部回答）；loss 只覆盖 assistant 正文 + 结尾 `<|im_end|>`（模型才会停），前缀/角色词/pad 不计 loss；`<|pad|>`(id=2) 仅是保留位。`train_from` 的模型结构必须与 pretrain 完全一致（尤其 `d_model`/`n_layers`/`d_head`）。
 
 ## Checkpoint 加载陷阱（高频翻车点）
 

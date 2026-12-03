@@ -1,7 +1,13 @@
 """
 自定义 BPE 训练器 - 不使用 tokenizers.trainers.BpeTrainer
 从头实现 BPE 合并算法，仅使用 tokenizers 库进行预处理和格式转换
-严格对齐 train_tokenizer.py 的所有设置
+
+两条路径都必须满足（与 train_tokenizer.py 对齐）：
+- BBPE=True : NFC + Split(Regex) + ByteLevel，换行 = 独立 token Ċ，
+              词表用 ByteLevel.alphabet() 保证 256 字节全覆盖
+- BBPE=False: NFKD + Split(Regex) + BPEDecoder，换行 = 独立 token "\\n"，
+              不再用 BertPreTokenizer（它会直接吞掉换行）
+两条路径都在保存前做往返自检，失败直接抛错。
 """
 from collections import defaultdict
 from tokenizers import (
@@ -16,7 +22,7 @@ from tokenizers import (
 from tqdm import tqdm
 
 # ========== 配置（与 train_tokenizer.py 完全一致）==========
-BBPE = False
+BBPE = True
 SPECIAL_TOKENS = [
     "<|endoftext|>",
     "<|beginoftext|>",
@@ -29,14 +35,32 @@ PRETOKENIZE_REGEX = r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{M}]+|\p{N}| ?
 VOCAB_SIZE = 7168
 MIN_FREQUENCY = 2
 LIMIT_ALPHABET = 65535  # 初始字符词表大小上限（不含特殊 token），保证留有 BPE 合并空间
-FILE_PATH = r"train_text\merged.txt"
-OUTPUT_PATH = r"tokenizer/bpe_tokenizer_7k_260724_xl.json"
+FILE_PATH = r"data\tokenizer_data.txt"
+# 与 train_tokenizer.py 及全链路配置（pre_train / SFT / 推理工具）使用同一个文件名，
+# 这样无论用哪支脚本训练，下游都不用改路径。
+OUTPUT_PATH = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
 
 
 def build_preprocessor():
-    """构建归一化器和预分词器（按 BBPE 分支，与 train_tokenizer.py 一致）"""
+    """构建归一化器和预分词器。
+
+    BBPE=True : NFC + Split(Regex) + ByteLevel（换行 -> Ċ）
+    BBPE=False: NFKD + Split(Regex)（换行 -> 字面 "\\n" 单 token）
+
+    注意 BBPE=False 分支原来是 BertPreTokenizer，它会把换行/空白直接吞掉
+    （实测 encode("\\n") -> []），所以统一改用同一个 Split(Regex) 预分词器。
+    """
+    normalizer = normalizers.NFC() if BBPE else normalizers.NFKD()
+    # 两条路径都靠这个正则把 [\r\n]+ 和空白隔离成独立 pre-token，
+    # 保证换行不会被 BPE 合并进相邻字符。
+    pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(
+            Regex(PRETOKENIZE_REGEX),
+            behavior="isolated",
+            invert=False,
+        ),
+    ])
     if BBPE:
-        normalizer = normalizers.NFC()
         pre_tokenizer = pre_tokenizers.Sequence([
             pre_tokenizers.Split(
                 Regex(PRETOKENIZE_REGEX),
@@ -45,9 +69,6 @@ def build_preprocessor():
             ),
             pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
         ])
-    else:
-        normalizer = normalizers.NFKD()
-        pre_tokenizer = pre_tokenizers.BertPreTokenizer()
     return normalizer, pre_tokenizer
 
 
@@ -64,9 +85,10 @@ def count_word_frequencies(normalizer, pre_tokenizer, file_path):
             for line in f:
                 line_bytes = len(line.encode("utf-8"))
                 pbar.update(line_bytes)
-                line = line.strip()
-                if not line:
-                    continue
+                # 保留行尾换行（旧版 line.strip() 会把换行彻底丢掉，
+                # 导致词表/语料里从未出现换行，encode 时退化成 <|unk|>）。
+                # 同时保留行首空白，避免 Ġ / 空格 token 丢失。
+                line = line.rstrip("\r\n") + "\n"
                 normalized = normalizer.normalize_str(line)
                 pre_tokenized = pre_tokenizer.pre_tokenize_str(normalized)
                 for token, _ in pre_tokenized:
@@ -90,10 +112,14 @@ def build_initial_vocab(word_freq, special_tokens, limit_alphabet):
     for token in special_tokens:
         vocab[token] = len(vocab)
 
-    # BBPE=False 时强制加入初始字母表（与 train_tokenizer.py 一致），即使语料中未出现
-    initial_alphabet = set()
-    if not BBPE:
-        initial_alphabet = set(list(string.ascii_letters) + list(string.digits) + ["\n"])
+    # BBPE=True 用 ByteLevel 全 256 字节表（含 Ċ/č），保证任意文本可逆、无 UNK；
+    # BBPE=False 用字符级字母表，必须显式包含字面换行 "\n"。
+    if BBPE:
+        initial_alphabet = set(pre_tokenizers.ByteLevel.alphabet())
+    else:
+        initial_alphabet = set(
+            list(string.ascii_letters) + list(string.digits) + ["\n"]
+        )
 
     # 统计语料中每个字符的频率（按词频加权）
     char_freq = defaultdict(int)
@@ -272,7 +298,7 @@ def train_bpe(word_freq, vocab, vocab_size, min_frequency):
 
             merged_token = id_to_token[A] + id_to_token[B]
             # 若 merged_token 已存在则复用已有 ID，避免 next_id 越界
-            if merged_token in vocadb:
+            if merged_token in vocab:
                 merged_id = vocab[merged_token]
             else:
                 merged_id = next_id
@@ -396,7 +422,7 @@ def train_bpe(word_freq, vocab, vocab_size, min_frequency):
                 compaction_threshold = max(n_positions // 5, 100000)
 
             pbar.update(1)
-            if len(merges) % 50 == 0:
+            if len(merges) % max(1, target_merges // 20) == 0:
                 print(f"  [进度] 已合并 {len(merges)}/{target_merges}, 当前频率={best_count}, "
                       f"合并位置数={len(merge_positions)}, n_positions={n_positions}", flush=True)
 
@@ -412,21 +438,17 @@ def build_and_save_tokenizer(vocab, merges, special_tokens, output_path):
     )
 
     tokenizer = Tokenizer(model)
+    # 与训练时完全同一套归一化器/预分词器（两条路径都保留换行）
+    normalizer, pre_tokenizer = build_preprocessor()
+    tokenizer.normalizer = normalizer
+    tokenizer.pre_tokenizer = pre_tokenizer
     if BBPE:
-        tokenizer.normalizer = normalizers.NFC()
-        tokenizer.pre_tokenizer = pre_tokenizers.Sequence([
-            pre_tokenizers.Split(
-                Regex(PRETOKENIZE_REGEX),
-                behavior="isolated",
-                invert=False,
-            ),
-            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-        ])
         tokenizer.post_processor = processors.ByteLevel(add_prefix_space=False)
         tokenizer.decoder = decoders.ByteLevel()
     else:
-        tokenizer.normalizer = normalizers.NFKD()
-        tokenizer.pre_tokenizer = pre_tokenizers.BertPreTokenizer()
+        # 旧分支用 BertPreTokenizer 且没设 decoder：换行被吞、decode 在字间插空格。
+        # Split(Regex) + BPEDecoder 后换行是独立 token，解码无损。
+        tokenizer.decoder = decoders.BPEDecoder()
 
     # 注册特殊 token 为 added_tokens
     tokenizer.add_special_tokens(special_tokens)
@@ -436,9 +458,54 @@ def build_and_save_tokenizer(vocab, merges, special_tokens, output_path):
     print(f"词表大小: {len(vocab)}, 合并数: {len(merges)}")
 
 
+def validate_tokenizer(tok: Tokenizer):
+    """两条路径共同的保存前自检：换行可用、关键文本可无损往返。"""
+    vocab = tok.get_vocab()
+    unk_id = tok.token_to_id("<|unk|>")
+    problems = []
+
+    if BBPE:
+        missing = [c for c in pre_tokenizers.ByteLevel.alphabet() if c not in vocab]
+        if missing:
+            problems.append(f"缺少 {len(missing)} 个字节 token，如 {missing[:8]}")
+    else:
+        if "\n" not in vocab:
+            problems.append("初始词表缺少字面换行 '\\n'")
+
+    nl = tok.encode("\n")
+    if not nl.ids or (unk_id is not None and unk_id in nl.ids):
+        problems.append(f"换行被编码成 <|unk|> 或空：{nl.tokens}")
+    elif len(nl.ids) != 1:
+        problems.append(f"换行不是单 token：{nl.tokens}"
+                        f"（Split 正则应把 [\\r\\n]+ 隔离）")
+
+    cases = [
+        "你好",
+        "第一段\n第二段",
+        "a\n\nb",
+        "a b",
+        'print("a\\nb")',
+        "<|im_start|>assistant\n你好",
+    ]
+    for s in cases:
+        ids = tok.encode(s).ids
+        if unk_id is not None and unk_id in ids:
+            problems.append(f"{s!r} 编码出 <|unk|>")
+            continue
+        back = tok.decode(ids, skip_special_tokens=False)
+        if back != s:
+            problems.append(f"{s!r} 往返失败：{back!r}")
+
+    if problems:
+        for p in problems:
+            print(f"  [FAIL] {p}")
+        raise RuntimeError("tokenizer 自检失败，拒绝使用。")
+    print(f"  [OK] 换行 -> {nl.tokens} (id={nl.ids})；关键文本往返通过")
+
+
 def main():
     print("=" * 60)
-    print("自定义 BPE 训练器（不使用 tokenizers.trainers）")
+    print(f"自定义 BPE 训练器（BBPE={BBPE}）")
     print("=" * 60)
 
     normalizer, pre_tokenizer = build_preprocessor()
@@ -457,14 +524,9 @@ def main():
 
     build_and_save_tokenizer(vocab, merges, SPECIAL_TOKENS, OUTPUT_PATH)
 
-    print("\n验证中...")
+    print("\n保存后自检...")
     test_tokenizer = Tokenizer.from_file(OUTPUT_PATH)
-    test_text = "你好，世界！Hello world!"
-    encoded = test_tokenizer.encode(test_text)
-    decoded = test_tokenizer.decode(encoded.ids)
-    print(f"测试文本: {test_text}")
-    print(f"Token 数: {len(encoded.ids)}")
-    print(f"解码结果: {decoded}")
+    validate_tokenizer(test_tokenizer)
     print("验证通过！")
 
 

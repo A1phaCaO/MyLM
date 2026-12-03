@@ -13,10 +13,11 @@ import tokenizers
 import rich.markdown
 
 # 导入模型文件
-config_dir = r"model\config_sft_ca8conv4_synthetic_mix_nano.json"  # SFT 训练时的模型本征配置
-tokenizer_dir = r"tokenizer/bbpe_tokenizer_7k_260723_xl.json"
-# 权重要与 config 配套：这里默认加载 SFT 产出，否则 SFT 配置 + base 权重只会得到 base 模型的行为
-model_dir = r"model\model_sft_ca8conv4_synthetic_mix_nano.pth"
+# 权重 / config / tokenizer 三者必须同代：新 tokenizer（261201）的 token id 与旧
+# 词表完全重排，配旧权重会静默输出乱码。
+config_dir = r"model\config_dense_flash_ca8conv4_261201.json"  # 密集模型配置
+tokenizer_dir = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
+model_dir = r"model\model_dense_flash_ca8conv4_261201.pth"
 
 with open(config_dir, 'r', encoding='utf-8') as f:
     config = json.load(f)
@@ -125,23 +126,23 @@ MAX_LEN = 256  # 生成步数上限（context 上限由 seq_max_len 决定，这
 T = 0.7
 TOP_P = 0.95         # 核采样，与 SFTTrainer.generate_test 对齐
 REP_P = 1.1          # 经典重复惩罚，与 SFTTrainer.generate_test 对齐
-INSTURCT_MODE = True  # True: SFT 指令模式，False: 纯文本续写模式
+INSTURCT_MODE = False  # True: SFT 指令模式，False: 纯文本续写模式
 # SFT 训练是「只训 assistant 正文 + <|im_end|>」、前缀不计 loss：
 # 推理端必须把 <|im_start|>user\n ... <|im_end|>\n<|im_start|>assistant\n 完整给全，
 # 且内容以 <|im_end|> 结束（模型正是靠这个 token 学会停）。模板必须与训练一致。
-MSG_SEP = "\\n"  # 字面反斜杠+n（真实换行 0x0A 会被 tokenizer 编码成 <|unk|>）
+MSG_SEP = "\n"  # 真实换行（tokenizer 已保留换行，Ċ 为独立 token）
 ASSISTANT_PREFIX = f"<|im_start|>assistant{MSG_SEP}"
 _im_end_id = tokenizer.token_to_id("<|im_end|>")
 
 
 def build_prompt(user_text: str, history: list | None = None) -> str:
-    """按 Qwen ChatML 拼提示：每条消息 <|im_start|>role\\n内容<|im_end|>\\n，末尾追加 assistant 头。
+    """按 Qwen ChatML 拼提示：每条消息 <|im_start|>role\n内容<|im_end|>\n，末尾追加 assistant 头。
 
     history 为 [(role, text), ...] 的形式，role ∈ {"user", "assistant"}，
-    内容统一保存为字面 \\n（与训练数据一致），显示时才替换成真实换行。
+    内容为真实文本（含真实换行）。
     """
     parts = list(history or [])
-    parts.append(("user", user_text.replace("\n", MSG_SEP)))
+    parts.append(("user", user_text))
     body = "".join(
         f"<|im_start|>{role}{MSG_SEP}{text}<|im_end|>{MSG_SEP}"
         for role, text in parts
@@ -179,7 +180,7 @@ while True:
     else:
 
         if INSTURCT_MODE:
-            # 字面 \n 对齐 SFT 数据格式（tokenizer 把真实换行归为 <|unk|>）
+            # 真实换行对齐 SFT 训练数据（tokenizer 已保留换行）
             prompt = build_prompt(start)
         else:
             prompt = start
@@ -195,7 +196,7 @@ while True:
             print_out=True,
             eos_id=_im_end_id,
         )
-        # 按 token 偏移只取生成部分，再把字面 \n 还原成换行用于显示
+        # 按 token 偏移只取生成部分（生成结果已是真实文本）
         gen_text = split_generated(prompt, raw_ans)
-        pretty = gen_text.replace(MSG_SEP, "\n")
+        pretty = gen_text
         rich.print(f"---最终输出---\n{pretty}")
