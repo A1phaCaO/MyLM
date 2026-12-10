@@ -10,8 +10,7 @@
   logit>0 ? logit/rep : logit*rep；再减去 count*freq + (count>0)*pres
 - vLLM apply_all_penalties / HF RepetitionPenaltyLogitsProcessor:
   同样的乘性 repetition；presence/frequency 是 OpenAI 语义
-- 本仓库 frequency_penalty 仍用「次数 / 上下文长度」的历史归一化口径，
-  故校验里也用该口径；presence/repetition 与业界一致。
+- frequency_penalty 也用业界口径：原始出现次数 × 系数（默认 0）。
 """
 
 import sys
@@ -73,19 +72,27 @@ def check_penalty_math():
     context = [0, 0, 2, 3]
     rep, freq, pres = 1.5, 0.5, 0.25
 
-    # 独立参考实现（llama.cpp 乘性规则 + 本仓库的相对频率口径）
+    # 独立参考实现（llama.cpp 乘性规则 + 业界原始次数频率口径）
     expected = logits.clone()
     for token in set(context):
         count = context.count(token)
         value = expected[token]
         expected[token] = value / rep if value > 0 else value * rep
-        expected[token] -= freq * count / len(context)
+        expected[token] -= freq * count
         expected[token] -= pres
 
     got = _apply_penalties(
         logits.clone(), context,
         repetition_penalty=rep, frequency_penalty=freq, presence_penalty=pres)
     assert torch.allclose(got, expected, atol=1e-6), (got, expected)
+
+    # frequency 单独校验：出现 2 次的 id0 减 1.0，出现 1 次的 id2/id3 各减 0.5
+    freq_only = _apply_penalties(logits.clone(), context, 1.0, 0.5, 0.0)
+    freq_expected = logits.clone()
+    freq_expected[0] -= 1.0
+    freq_expected[2] -= 0.5
+    freq_expected[3] -= 0.5
+    assert torch.allclose(freq_only, freq_expected, atol=1e-6)
 
     # 全关时原样返回；负 presence 是「鼓励重复」，不该报错
     assert _apply_penalties(logits, [], 1.0, 0.0, 0.0) is logits
@@ -165,7 +172,7 @@ def check_real():
     generator = TextGenerator(model, tokenizer, device, padding_side="none")
     out = generator.generate(
         "你好", gen_seq_len=12, temperature=0.8, top_k=20, top_p=0.95,
-        repetition_penalty=1.1, frequency_penalty=1.0, presence_penalty=0.5,
+        repetition_penalty=1.0, presence_penalty=1.5,  # frequency 默认 0
         print_out=False)
     assert isinstance(out, str) and out
     print(f"[real] 真实生成冒烟 OK: {out[:120]!r}")

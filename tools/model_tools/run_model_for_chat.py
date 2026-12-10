@@ -110,7 +110,8 @@ test_generator = TextGenerator(model, tokenizer, 'cuda', padding_side="none")
 MAX_LEN = 256  # 生成步数上限（SFT config seq_max_len 为 512，此处仅控制生成长度）
 T = 0.8
 TOP_P = 0.95         # 核采样，与 SFTTrainer.generate_test 对齐
-REP_P = 1.1          # 经典重复惩罚，与 SFTTrainer.generate_test 对齐
+REP_P = 1.0          # 经典重复惩罚（1.0 = 关闭），与 SFTTrainer.generate_test 对齐
+PRES_P = 1.5         # presence 惩罚：出现过的 token 减一次固定值
 INSTURCT_MODE = True
 _im_end_id = tokenizer.token_to_id("<|im_end|>")
 
@@ -154,6 +155,9 @@ while True:
     elif start[:2] == 'R=':
         REP_P = float(start[2:])
         print(f'REP_P={REP_P}')
+    elif start[:2] == 'V=':
+        PRES_P = float(start[2:])
+        print(f'PRES_P={PRES_P}')
     elif start.strip().lower() in ("clear", "cls", "new"):
         history.clear()
         print("已清空对话历史")
@@ -179,7 +183,7 @@ while True:
             top_k=20,
             top_p=TOP_P,
             repetition_penalty=REP_P,
-            frequency_penalty=1,
+            presence_penalty=PRES_P,
             eos_id=_im_end_id,
         )
         # 只取生成部分：按 token 偏移截取（prompt 未超长截断时，decode 与生成内部序列一致）

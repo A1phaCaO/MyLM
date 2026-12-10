@@ -93,8 +93,7 @@ def run(q, greedy=False):
         temperature=1.0 if greedy else 0.7,
         top_k=1 if greedy else 20,
         top_p=None if greedy else 0.95,
-        repetition_penalty=1.0 if greedy else 1.1,
-        frequency_penalty=0.0 if greedy else 1.2,
+        presence_penalty=0.0 if greedy else 1.5,
         print_out=False, eos_id=IM_END,
     )
     body = out[len(p):]

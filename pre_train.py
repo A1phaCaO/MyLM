@@ -1195,13 +1195,13 @@ class PreTrainer:
 
     def generate_test(self, start: str = "今天", gen_len: int = 25, verbose: bool = True,
                       temperature: float = 0.7, top_k: int = 20, top_p: float = None,
-                      repetition_penalty: float = 1.0, frequency_penalty: float = 1.5):
+                      repetition_penalty: float = 1.0, presence_penalty: float = 1.5):
         """文本生成测试（返回文本；verbose=True 时打印到控制台）"""
         self.model.eval()
         ans = self.generator.generate(
             start_token=start, gen_seq_len=gen_len, print_out=False,
             temperature=temperature, top_k=top_k, top_p=top_p,
-            repetition_penalty=repetition_penalty, frequency_penalty=frequency_penalty,
+            repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
         )
         ans = ans[len(start):]  # 截掉start_token
         result = "".join(ans)
@@ -1272,7 +1272,7 @@ if __name__ == "__main__":
                         start_token=start,
                         gen_seq_len=MAX_LEN,
                         temperature=T,
-                        frequency_penalty=1.5,
+                        presence_penalty=1.5,
                         print_out=False,
                     )
                 )

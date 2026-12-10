@@ -16,8 +16,8 @@ def _apply_penalties(logits, context, repetition_penalty=1.0,
     与 llama.cpp 的 penalties sampler 同一口径：
     - repetition：出现过的 token 做乘性惩罚（logit>0 除以 penalty，
       否则乘以 penalty——负 logit 直接除会反而变得更可能）
-    - frequency：按出现次数线性减分。llama.cpp / vLLM 用原始次数；
-      本仓库沿用历史口径「次数 / 上下文长度」（见 generate() docstring）
+    - frequency：按原始出现次数线性减分，与 llama.cpp / vLLM / OpenAI
+      一致（不再按上下文长度归一化）
     - presence：只要出现过至少一次就减一次固定值，与出现次数无关
 
     计数窗口就是当前 context（prompt + 已生成 token，上限 seq_max_len）。
@@ -34,10 +34,8 @@ def _apply_penalties(logits, context, repetition_penalty=1.0,
         logits[unique] = torch.where(
             values > 0, values / repetition_penalty, values * repetition_penalty)
     if frequency_penalty != 0.0:
-        # 历史口径：按上下文长度归一化，避免长上下文里惩罚无限累积；
-        # 与 OpenAI / llama.cpp / vLLM 的「原始次数」口径不同。
-        logits[unique] = logits[unique] - (
-            counts.float() * frequency_penalty / max(len(context), 1))
+        # 业界口径（OpenAI / llama.cpp / vLLM）：每个出现次数减一次固定值
+        logits[unique] = logits[unique] - counts.float() * frequency_penalty
     if presence_penalty != 0.0:
         logits[unique] = logits[unique] - presence_penalty
     return logits
@@ -69,14 +67,14 @@ class TextGenerator:
         start_token: str,
         gen_seq_len=30,
         temperature=0.7,
-        frequency_penalty=1.5,
+        frequency_penalty=0.0,
         top_k=20,
         top_p=None,
         repetition_penalty=1.0,
         print_out=True,
         eos_id=None,
         padding_side=None,
-        presence_penalty=0.0,
+        presence_penalty=1.5,
     ):
         """自回归生成。
 
@@ -94,9 +92,8 @@ class TextGenerator:
         Args:
             repetition_penalty: 乘性重复惩罚（>1 抑制、<1 鼓励）。
                 出现过的 token：正 logit 除以该值，负 logit 乘以该值。
-            frequency_penalty: 按出现次数减分；本仓库沿用「次数 / 上下文
-                长度」的历史归一化口径，与 OpenAI / llama.cpp / vLLM 的
-                原始次数口径不同（改动默认值会破坏已调好的推理参数）。
+            frequency_penalty: 按原始出现次数减分，与 OpenAI / llama.cpp /
+                vLLM 一致；默认 0（关闭）。
             presence_penalty: 出现过的 token 一律减一次固定值（与次数无关），
                 语义对齐 llama.cpp 的 --presence-penalty / vLLM / OpenAI。
                 三者的计数窗口都是当前 context（含 prompt，与 llama.cpp

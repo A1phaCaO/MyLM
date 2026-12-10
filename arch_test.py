@@ -537,8 +537,7 @@ class ArchTestTrainer:
             try:
                 ans = self.generator.generate(
                     start_token=prompt, gen_seq_len=self.config.gen_len,
-                    print_out=False, temperature=0.7, top_k=20,
-                    frequency_penalty=1.5)
+                    print_out=False, temperature=0.7, top_k=20)
                 text = "".join(ans)[len(prompt):]
             except Exception as exc:
                 print(f"[gen] 生成探针失败（已关闭）: {exc}")
