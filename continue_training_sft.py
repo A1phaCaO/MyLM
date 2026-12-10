@@ -37,10 +37,10 @@ class TrainingConfig:
     # 必须是「保留换行」重训的 tokenizer（换行 = 独立 token Ċ）。
     # 旧 tokenizer（07-23 版）没有换行 token，SFTTextDataset 会直接报错。
     tokenizer_dir: str = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
-    model_save_dir: str = r"model\model_dense_flash_ca8conv4_sft_261201.pth"
+    model_save_dir: str = r"model\model_dense_flash_ca8conv4_261201_sftv3.pth"
     ckpt_save_dir: str = r"ckpt\sft_ckpt.pth"
-    config_save_dir: str = r"model\config_flash_sft_261201.json"
-    log_dir: str = r"logs/sft/" +"sft_261201_"+ time.strftime("%y%m%d-%H%M")
+    config_save_dir: str = r"model\config_flash_261201_sftv3.json"
+    log_dir: str = r"logs/sft/" +"sft_261204_v3"+ time.strftime("%y%m%d-%H%M")
     padding_side: str = "right"   # 右 pad：左截断保留回答尾部 + pad 加在尾部，
     #                                 causal mask 天然隔离 pad，不再依赖 seq_mask 零假设
 
@@ -48,9 +48,9 @@ class TrainingConfig:
     seed: int = 42
     epochs: int = 1
     batch_size: int = 16
-    batch_acceleration: int = 4
+    batch_acceleration: int = 2
     dataset_downsample: float = 1   # (0,1)=降采样, 1=全量, >1=重复（SFTTextDataset 语义）
-    valset_rate: float = 0.01
+    valset_rate: float = 0.009
     val_interval_step: int = 300
     seq_max_len: int = 768   # pretrain 为 384，SFT 扩到 768（2x）
     #                            （加载时过滤 RoPE buffer 形状失配，重建为 768）
@@ -60,10 +60,10 @@ class TrainingConfig:
     exclude_moe_from_compile: bool = False
 
     # 优化参数（SFT 微调远小于 pretrain 的 4e-3）
-    learning_rate: float = 2e-4
-    min_learning_rate: float = 2e-5   # WSD 衰减到峰值 LR 的 10%（2e-5 / 2e-4）
+    learning_rate: float = 3e-4
+    min_learning_rate: float = 3e-5   # WSD 衰减到峰值 LR 的 10%（2e-5 / 2e-4）
     lr_decay_start_rate: int = 0.8    # 最后 20% 步数线性衰减
-    warmup_steps: int = 5
+    warmup_steps: int = 10
     use_amp: bool = True
 
     model_args = MyLMArgs(
@@ -236,13 +236,17 @@ class SFTTrainer(PreTrainer):
         try:
             model.load_state_dict(state_dict, strict=True)
         except Exception as e:
-            print(f'{str(e)[:70]}...')
+            print(f'{str(e)[:100]}...')
             miss, unexpect = model.load_state_dict(state_dict, strict=False)
             print(f'已使用非严格加载\n缺失{len(miss)}个参数，未匹配{len(unexpect)}个参数')
             if len(miss) < 10:
                 print(f'缺失参数：{miss}')
+            else:
+                print(f'缺失参数：{miss[:10]} ...')
             if len(unexpect) < 10:
                 print(f'未匹配参数：{unexpect}')
+            else:
+                print(f'未匹配参数：{unexpect[:10]} ...')
 
         if not has_full_state:
             print("纯权重 checkpoint：跳过优化器/调度器/训练状态恢复")

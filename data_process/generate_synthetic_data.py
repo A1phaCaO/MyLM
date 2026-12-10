@@ -53,7 +53,7 @@ from chatml_format import escape_text  # noqa: E402
 # 以下为未指定 CLI 参数时的默认值；日常调参直接走命令行（如 --temp 0.9 --max-tokens 512）
 
 # llama.cpp 二进制目录（含 llama-server.exe）
-LLAMA_BIN_DIR = r"D:\llama-b10472-bin-win-cuda-13.3-x64"
+LLAMA_BIN_DIR = r"D:\llama-b12977-bin-win-cuda-13.5-x64"
 LLAMA_SERVER_EXE = os.path.join(LLAMA_BIN_DIR, "llama-server.exe")
 
 # 模型路径（GGUF）
@@ -235,6 +235,7 @@ class LlamaServer:
             "--poll", "1",
             # 服务级禁用 Qwen 思考模式，所有请求生效
             "--chat-template-kwargs", '{"enable_thinking": false}',
+            "-ncmoe", "99",
             "--reasoning", "off",
             # 禁用 prompt cache（cache-ram 默认 8GB）：每次请求都是全新对话，
             # 缓存无法复用，实测内存会随请求数线性增长到 8GB 上限

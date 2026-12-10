@@ -15,9 +15,9 @@ import rich.markdown
 # 导入模型文件
 # 权重 / config / tokenizer 三者必须同代：新 tokenizer（261201）的 token id 与旧
 # 词表完全重排，配旧权重会静默输出乱码。
-config_dir = r"model\config_dense_flash_ca8conv4_261201.json"  # 密集模型配置
+config_dir = r"model\config_flash_261201_sftv3.json"  # 密集模型配置
 tokenizer_dir = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
-model_dir = r"model\model_dense_flash_ca8conv4_261201.pth"
+model_dir = r"model\model_dense_flash_ca8conv4_261201_sftv3.pth"
 
 with open(config_dir, 'r', encoding='utf-8') as f:
     config = json.load(f)
@@ -122,11 +122,11 @@ except Exception as e:
         raise SystemExit(f"加载失败：{len(unexpect)} 个参数未匹配：{unexpect[:5]}") from None
 
 test_generator = TextGenerator(model, tokenizer, 'cuda', padding_side="none")
-MAX_LEN = 256  # 生成步数上限（context 上限由 seq_max_len 决定，这里只控生成长度）
-T = 0.7
-TOP_P = 0.95         # 核采样，与 SFTTrainer.generate_test 对齐
-REP_P = 1.1          # 经典重复惩罚，与 SFTTrainer.generate_test 对齐
-INSTURCT_MODE = False  # True: SFT 指令模式，False: 纯文本续写模式
+MAX_LEN = 448  # 生成步数上限（context 上限由 seq_max_len 决定，这里只控生成长度）
+T = 0.6
+TOP_P = 0.7         # 核采样，与 SFTTrainer.generate_test 对齐
+REP_P = 1          # 经典重复惩罚，与 SFTTrainer.generate_test 对齐
+INSTURCT_MODE = True  # True: SFT 指令模式，False: 纯文本续写模式
 # SFT 训练是「只训 assistant 正文 + <|im_end|>」、前缀不计 loss：
 # 推理端必须把 <|im_start|>user\n ... <|im_end|>\n<|im_start|>assistant\n 完整给全，
 # 且内容以 <|im_end|> 结束（模型正是靠这个 token 学会停）。模板必须与训练一致。
