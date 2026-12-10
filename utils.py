@@ -9,6 +9,38 @@ import math
 from models import MoEFFN
 
 
+def _apply_penalties(logits, context, repetition_penalty=1.0,
+                     frequency_penalty=0.0, presence_penalty=0.0):
+    """对 logits 原地施加 repetition / frequency / presence 三种惩罚。
+
+    与 llama.cpp 的 penalties sampler 同一口径：
+    - repetition：出现过的 token 做乘性惩罚（logit>0 除以 penalty，
+      否则乘以 penalty——负 logit 直接除会反而变得更可能）
+    - frequency：按原始出现次数线性减分，与 llama.cpp / vLLM / OpenAI
+      一致（不再按上下文长度归一化）
+    - presence：只要出现过至少一次就减一次固定值，与出现次数无关
+
+    计数窗口就是当前 context（prompt + 已生成 token，上限 seq_max_len）。
+    """
+    if (repetition_penalty == 1.0 and frequency_penalty == 0.0
+            and presence_penalty == 0.0) or not context:
+        return logits
+
+    ctx = torch.as_tensor(context, dtype=torch.long, device=logits.device)
+    unique, counts = torch.unique(ctx, return_counts=True)
+
+    if repetition_penalty != 1.0:
+        values = logits[unique]
+        logits[unique] = torch.where(
+            values > 0, values / repetition_penalty, values * repetition_penalty)
+    if frequency_penalty != 0.0:
+        # 业界口径（OpenAI / llama.cpp / vLLM）：每个出现次数减一次固定值
+        logits[unique] = logits[unique] - counts.float() * frequency_penalty
+    if presence_penalty != 0.0:
+        logits[unique] = logits[unique] - presence_penalty
+    return logits
+
+
 class TextGenerator:
     def __init__(
         self,
@@ -35,13 +67,14 @@ class TextGenerator:
         start_token: str,
         gen_seq_len=30,
         temperature=0.7,
-        frequency_penalty=1.5,
+        frequency_penalty=0.0,
         top_k=20,
         top_p=None,
         repetition_penalty=1.0,
         print_out=True,
         eos_id=None,
         padding_side=None,
+        presence_penalty=1.5,
     ):
         """自回归生成。
 
@@ -52,7 +85,20 @@ class TextGenerator:
         - bf16 autocast 对齐训练精度
         - 可选 eos_id 停止（SFT 传 <|im_end|> id）
 
+        采样链顺序对齐 llama.cpp / vLLM / HF：先施加三种 penalty，再
+        temperature，再 top_k、top_p，最后 softmax + multinomial。
+        temperature=0 走 argmax 贪心，不做随机采样。
+
         Args:
+            repetition_penalty: 乘性重复惩罚（>1 抑制、<1 鼓励）。
+                出现过的 token：正 logit 除以该值，负 logit 乘以该值。
+            frequency_penalty: 按原始出现次数减分，与 OpenAI / llama.cpp /
+                vLLM 一致；默认 0（关闭）。
+            presence_penalty: 出现过的 token 一律减一次固定值（与次数无关），
+                语义对齐 llama.cpp 的 --presence-penalty / vLLM / OpenAI。
+                三者的计数窗口都是当前 context（含 prompt，与 llama.cpp
+                一致；vLLM / OpenAI 只统计已生成 token），上限 seq_max_len。
+            top_k / top_p: 在 temperature 缩放后的 logits 上截断。
             padding_side: 默认取构造时传入的值（"none"）；"none" = 仅尾部截断、
                 （纯 causal）；"left" = 左 pad 到 seq_max_len；"right" = 右 pad
                 到 seq_max_len。后两者显式构造布尔 padding_mask 传入模型
@@ -63,6 +109,22 @@ class TextGenerator:
         Returns:
             str: 完整解码文本（旧版返回 list[str]，调用方 "".join() 对 str 同样兼容）
         """
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError(f"temperature 必须 >= 0 且有限，got {temperature}")
+        if top_k is not None and top_k <= 0:
+            raise ValueError(f"top_k 必须为正整数，got {top_k}")
+        if top_p is not None and not (0.0 <= top_p <= 1.0):
+            raise ValueError(f"top_p 必须在 [0, 1]，got {top_p}")
+        for name, value in (
+            ("repetition_penalty", repetition_penalty),
+            ("frequency_penalty", frequency_penalty),
+            ("presence_penalty", presence_penalty),
+        ):
+            if not math.isfinite(value):
+                raise ValueError(f"{name} 必须是有限值，got {value}")
+        if repetition_penalty <= 0:
+            raise ValueError(f"repetition_penalty 必须 > 0，got {repetition_penalty}")
+
         with torch.no_grad():
             if padding_side is None:
                 padding_side = self.padding_side
@@ -111,54 +173,46 @@ class TextGenerator:
                     out = self.model(input_tensor, padding_mask=padding_mask)
                 logits = out[0, logits_pos, :].float()
 
-                # 经典重复惩罚（repetition_penalty，HuggingFace 风格）：
-                # 对上下文里出现过的 token 直接缩放其 logits，抑制已经说过的词。
-                # 与 frequency_penalty 互补——后者按出现频次线性减分，
-                # 前者是乘性且对频次不敏感，更稳。
-                if repetition_penalty != 1.0:
-                    for prev_id in set(context):
-                        if logits[prev_id] > 0:
-                            logits[prev_id] /= repetition_penalty
-                        else:
-                            logits[prev_id] *= repetition_penalty
+                # 三种惩罚在 temperature / top_k / top_p 之前施加，
+                # 与 llama.cpp / vLLM / HF 的采样链一致。
+                logits = _apply_penalties(
+                    logits,
+                    context,
+                    repetition_penalty=repetition_penalty,
+                    frequency_penalty=frequency_penalty,
+                    presence_penalty=presence_penalty,
+                )
 
-                # 频率惩罚（按相对频率归一化：penalty = 出现频率 × 系数。
-                # 旧实现 penalty = counts × 系数，长上下文下 counts 随序列增长
-                # 累积，高频词 logits 被减几十导致完全被抑制、输出退化，
-                # 而短上下文下惩罚又几乎为 0，效果随输入长度剧烈波动）
-                if frequency_penalty != 0:
-                    ctx_tensor = torch.tensor(context, device=self.device)
-                    unique, counts = torch.unique(
-                        ctx_tensor, return_counts=True)
-                    penalty = torch.zeros_like(logits)
-                    penalty[unique] = (
-                        counts.float() * frequency_penalty / max(len(context), 1)
-                    )
-                    logits = logits - penalty
+                if temperature == 0:
+                    # 贪心（vLLM 在 temperature < 1e-5 时同样走 argmax）
+                    next_token_id = int(torch.argmax(logits).item())
+                else:
+                    scaled_logits = logits / temperature
 
-                # top_p 核采样（nucleus）：按概率从高到低累加，截掉累计超过
-                # top_p 的尾部 token；至少保留概率最高的 1 个，避免全 -inf。
-                if top_p is not None and 0.0 < top_p < 1.0:
-                    sorted_logits, sorted_indices = torch.sort(
-                        logits, descending=True)
-                    cumulative_probs = torch.cumsum(
-                        F.softmax(sorted_logits, dim=-1), dim=-1)
-                    sorted_to_remove = cumulative_probs > top_p
-                    sorted_to_remove[0] = False
-                    logits[sorted_indices[sorted_to_remove]] = -float("Inf")
+                    # top_k：temperature 是正缩放，不改变排序，可直接在
+                    # 缩放后的 logits 上截断（HF TopKLogitsWarper 口径）。
+                    if top_k is not None and top_k > 0:
+                        k = min(top_k, scaled_logits.size(-1))
+                        threshold = torch.topk(scaled_logits, k)[0][..., -1]
+                        scaled_logits = scaled_logits.masked_fill(
+                            scaled_logits < threshold, -float("inf"))
 
-                # top_k
-                if top_k is not None and top_k > 0:
-                    k = min(top_k, logits.size(-1))
-                    indices_to_remove = (
-                        logits < torch.topk(logits, k)[0][..., -1, None]
-                    )
-                    logits[indices_to_remove] = -float("Inf")
+                    # top_p 核采样（nucleus）：HF TopPLogitsWarper 口径，
+                    # 升序累计概率，移除累计质量 <= 1-top_p 的尾部 token；
+                    # 至少保留 1 个，避免全 -inf 导致 NaN。
+                    if top_p is not None and 0.0 < top_p < 1.0:
+                        sorted_logits, sorted_indices = torch.sort(
+                            scaled_logits, descending=False)
+                        cumulative_probs = torch.cumsum(
+                            F.softmax(sorted_logits, dim=-1), dim=-1)
+                        sorted_to_remove = cumulative_probs <= (1.0 - top_p)
+                        sorted_to_remove[-1] = False
+                        scaled_logits[sorted_indices[sorted_to_remove]] = -float(
+                            "inf")
 
-                # 采样
-                probabilities = F.softmax(logits / temperature, dim=-1)
-                next_token_id = probabilities.multinomial(
-                    num_samples=1).item()
+                    probabilities = F.softmax(scaled_logits, dim=-1)
+                    next_token_id = probabilities.multinomial(
+                        num_samples=1).item()
 
                 # EOS 停止
                 if eos_id is not None and next_token_id == eos_id:

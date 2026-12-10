@@ -211,7 +211,7 @@ def phase_exp2_generate(padding_side):
         gen.generate(
             start_token="人工智能", gen_seq_len=EXP2_GEN_LEN,
             print_out=False, temperature=0.7, top_k=20,
-            frequency_penalty=1.5, padding_side=padding_side,
+            padding_side=padding_side,
         )
         torch.cuda.synchronize()
         t1 = time.perf_counter()
@@ -239,8 +239,7 @@ def phase_exp2_eager():
     for r in range(EXP2_ROUNDS):
         t0 = time.perf_counter()
         gen.generate(start_token="人工智能", gen_seq_len=EXP2_GEN_LEN,
-                     print_out=False, temperature=0.7, top_k=20,
-                     frequency_penalty=1.5)
+                     print_out=False, temperature=0.7, top_k=20)
         torch.cuda.synchronize()
         t1 = time.perf_counter()
         rounds.append({"round": r, "wall_s": round(t1 - t0, 3),

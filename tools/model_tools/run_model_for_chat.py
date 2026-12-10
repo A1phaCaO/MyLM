@@ -14,11 +14,9 @@ import rich.markdown
 # 导入模型文件
 # 权重 / config / tokenizer 三者必须同代：新 tokenizer（261201）的 token id 与旧
 # 词表完全重排，配旧权重的 embedding 查表会静默得到无意义输出。
-config_dir = r"model\config_dense_flash_ca8conv4_261201.json"  # 与下方权重同代的 base 配置
+config_dir = r"model\config_flash_261201_sftv3.json"
 tokenizer_dir = r"tokenizer/bbpe_tokenizer_7k_261201_900M.json"
-# 权重要与 config 配套。当前只训完 base（pretrain），SFT 尚未产出可用权重；
-# SFT 完成后改成对应的 model_*_sft_*.pth / config_*sft*.json 即可。
-model_dir = r"model\model_dense_flash_ca8conv4_261201.pth"
+model_dir = r"model\model_dense_flash_ca8conv4_261201_sftv3.pth"
 
 with open(config_dir, 'r', encoding='utf-8') as f:
     config = json.load(f)
@@ -107,10 +105,11 @@ except Exception as e:
         print(f'未匹配参数：{unexpect}')
 
 test_generator = TextGenerator(model, tokenizer, 'cuda', padding_side="none")
-MAX_LEN = 256  # 生成步数上限（SFT config seq_max_len 为 512，此处仅控制生成长度）
-T = 0.8
-TOP_P = 0.95         # 核采样，与 SFTTrainer.generate_test 对齐
-REP_P = 1.1          # 经典重复惩罚，与 SFTTrainer.generate_test 对齐
+MAX_LEN = 768  # 生成步数上限（SFT config seq_max_len 为 512，此处仅控制生成长度）
+T = 1
+TOP_P = 0.8         # 核采样，与 SFTTrainer.generate_test 对齐
+REP_P = 1         # 经典重复惩罚（1.0 = 关闭），与 SFTTrainer.generate_test 对齐
+PRES_P = 2     # presence 惩罚：出现过的 token 减一次固定值
 INSTURCT_MODE = True
 _im_end_id = tokenizer.token_to_id("<|im_end|>")
 
@@ -154,6 +153,9 @@ while True:
     elif start[:2] == 'R=':
         REP_P = float(start[2:])
         print(f'REP_P={REP_P}')
+    elif start[:2] == 'V=':
+        PRES_P = float(start[2:])
+        print(f'PRES_P={PRES_P}')
     elif start.strip().lower() in ("clear", "cls", "new"):
         history.clear()
         print("已清空对话历史")
@@ -179,7 +181,7 @@ while True:
             top_k=20,
             top_p=TOP_P,
             repetition_penalty=REP_P,
-            frequency_penalty=1,
+            presence_penalty=PRES_P,
             eos_id=_im_end_id,
         )
         # 只取生成部分：按 token 偏移截取（prompt 未超长截断时，decode 与生成内部序列一致）

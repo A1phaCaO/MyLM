@@ -78,7 +78,6 @@ SEP = "\\n"
 q = "有哪些技巧可以帮助快速整理杂乱的文件？"
 prompt = f"<|im_start|>user{SEP}{q}<|im_end|>{SEP}<|im_start|>assistant{SEP}"
 out = gen.generate(prompt, gen_seq_len=120, temperature=0.7, top_k=20, top_p=0.95,
-                   repetition_penalty=1.1, frequency_penalty=1.2,
                    print_out=False, eos_id=tok.token_to_id("<|im_end|>"))
 body = out[len(prompt):]
 print("\n[gen] body 原始字符（repr）:")

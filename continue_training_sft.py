@@ -286,11 +286,12 @@ class SFTTrainer(PreTrainer):
 
     def generate_test(self, start: str = "你好", gen_len: int = 80,
                       temperature: float = 0.7, top_k: int = 20,
-                      top_p: float = 0.95, repetition_penalty: float = 1.1,
-                      frequency_penalty: float = 1.0, verbose: bool = True):
+                      top_p: float = 0.95, repetition_penalty: float = 1.0,
+                      presence_penalty: float = 1.5, verbose: bool = True):
         """对话式生成测试：包装成 ChatML 并在 <|im_end|> 处停止。
-        采样超参与 run_model_for_state.py 对齐（temperature/top_k/top_p/
-        repetition_penalty/frequency_penalty），保证训练 val 与推理一致。"""
+        采样超参与推理工具对齐（temperature/top_k/top_p/
+        repetition_penalty/presence_penalty；frequency_penalty 关闭），
+        保证训练 val 与推理一致。"""
         self.model.eval()
         # 真实换行对齐 SFT 训练数据格式（tokenizer 已保留换行，Ċ 为独立 token）
         prompt = f"<|im_start|>user\n{start}<|im_end|>\n<|im_start|>assistant\n"
@@ -299,10 +300,10 @@ class SFTTrainer(PreTrainer):
             start_token=prompt,
             gen_seq_len=gen_len,
             temperature=temperature,
-            frequency_penalty=frequency_penalty,
             top_k=top_k,
             top_p=top_p,
             repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
             print_out=False,
             eos_id=im_end_id,  # 生成到 <|im_end|> 自动停止
         )
@@ -343,7 +344,6 @@ if __name__ == "__main__":
                     gen_len=80,
                     temperature=0.7,
                     top_k=20,
-                    frequency_penalty=1.2,
                     verbose=False,
                 )
             )

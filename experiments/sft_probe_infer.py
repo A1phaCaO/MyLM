@@ -199,11 +199,11 @@ for tag, q in PROMPTS:
     print(f"[{tag}] Q: {q}")
     out_pre = gen_pre.generate(prompt, gen_seq_len=80, temperature=1.0, top_k=1,
                                top_p=None, repetition_penalty=1.0,
-                               frequency_penalty=0.0, print_out=False)
+                               presence_penalty=0.0, print_out=False)
     txt_pre = out_pre[len(prompt):]
     out_sft = gen_sft.generate(prompt, gen_seq_len=80, temperature=1.0, top_k=1,
                                top_p=None, repetition_penalty=1.0,
-                               frequency_penalty=0.0, print_out=False,
+                               presence_penalty=0.0, print_out=False,
                                eos_id=IM_END)
     txt_sft = out_sft[len(prompt):]
     print(f"  pretrain: {txt_pre!r}")
@@ -219,7 +219,7 @@ for label, sep in [("真实换行", "\n"), ("字面\\n", "\\n")]:
     n_unk = ids.count(tok.token_to_id("<|unk|>"))
     out = gen_sft.generate(prompt, gen_seq_len=80, temperature=1.0, top_k=1,
                            top_p=None, repetition_penalty=1.0,
-                           frequency_penalty=0.0, print_out=False, eos_id=IM_END)
+                           presence_penalty=0.0, print_out=False, eos_id=IM_END)
     print(f"  [{label}] prompt tokens={len(ids)} 其中 <|unk|>={n_unk}")
     print(f"    out: {out[len(prompt):]!r}")
 

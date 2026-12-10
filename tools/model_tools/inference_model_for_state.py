@@ -125,7 +125,8 @@ test_generator = TextGenerator(model, tokenizer, 'cuda', padding_side="none")
 MAX_LEN = 448  # 生成步数上限（context 上限由 seq_max_len 决定，这里只控生成长度）
 T = 0.6
 TOP_P = 0.7         # 核采样，与 SFTTrainer.generate_test 对齐
-REP_P = 1          # 经典重复惩罚，与 SFTTrainer.generate_test 对齐
+REP_P = 1.0         # 经典重复惩罚（1.0 = 关闭），与 SFTTrainer.generate_test 对齐
+PRES_P = 1.5        # presence 惩罚：出现过的 token 减一次固定值
 INSTURCT_MODE = True  # True: SFT 指令模式，False: 纯文本续写模式
 # SFT 训练是「只训 assistant 正文 + <|im_end|>」、前缀不计 loss：
 # 推理端必须把 <|im_start|>user\n ... <|im_end|>\n<|im_start|>assistant\n 完整给全，
@@ -177,6 +178,9 @@ while True:
     elif start[:2] == 'R=':
         REP_P = float(start[2:])
         print(f'REP_P={REP_P}')
+    elif start[:2] == 'V=':
+        PRES_P = float(start[2:])
+        print(f'PRES_P={PRES_P}')
     else:
 
         if INSTURCT_MODE:
@@ -192,7 +196,7 @@ while True:
             top_k=20,
             top_p=TOP_P,
             repetition_penalty=REP_P,
-            frequency_penalty=0.5,
+            presence_penalty=PRES_P,
             print_out=True,
             eos_id=_im_end_id,
         )
