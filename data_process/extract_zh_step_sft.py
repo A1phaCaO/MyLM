@@ -13,10 +13,10 @@ from tqdm import tqdm
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chatml_format import escape_text  # noqa: E402
 
-INPUT_PATH = r"train_text\RAW\Step-SFT-chunk 96.json"
-OUTPUT_PATH = r"train_text\SFT\step_sft_chunk96_zh_sft.txt"
+INPUT_PATH = r"train_text\RAW\Step-SFT-chunk_94.json"
+OUTPUT_PATH = r"train_text\SFT\step_sft_chunk94_zh_sft.txt"
 
-CJK_RATIO_THRESHOLD = 0.4
+CJK_RATIO_THRESHOLD = 0.1
 
 
 def cjk_ratio(text):
